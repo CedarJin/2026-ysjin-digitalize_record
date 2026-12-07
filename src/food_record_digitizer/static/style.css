@@ -100,3 +100,11 @@ dialog{border-radius:5px;box-shadow:0 10px 40px #26313d20}dialog::backdrop{backg
 .page-check.is-checked{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 12px;min-height:30px}
 .page-check-summary{font-size:12px;color:var(--muted)}
 .page-check.is-checked #page-details{padding:3px 8px;margin:0;font-size:12px}
+
+.review-changed{background:#fff3cd;border-left:4px solid #b77900;padding:10px}.review-added{background:#e5f5e9;border-left:4px solid #27834b;padding:10px}.review-before{font-size:13px;margin:6px 0;color:#594417}.review-before p{white-space:pre-wrap;overflow-wrap:anywhere}#inspection-banner{display:block}
+
+.drag-food{cursor:grab;font-size:24px;padding:4px 10px;touch-action:none}.drag-food:active{cursor:grabbing}.food-drop{border:2px dashed #82958a;padding:12px;margin:10px 0;border-radius:8px;color:#435b50}.drop-active{outline:3px solid #31795e;background:#e9f5ef!important}.food-find{position:static;background:var(--panel,#fff);padding:10px}.food-find label{flex:1}.food-find input{width:100%}details.item[hidden]{display:none}.ingredient[draggable=true] h4{cursor:grab}.item>summary .danger{border:1px solid #b43c36;color:#a32a25;background:#fff0ef}
+
+.food-find[hidden],.food-drop[hidden]{display:none}.item>summary{flex-wrap:wrap}.recipe-panel>summary{font-weight:600}
+
+.item>summary>.delete-food{margin-left:auto;padding:4px 7px;font-size:11px;min-height:26px;color:var(--muted);border:1px solid transparent;background:transparent;flex:0 0 auto}.item>summary>.delete-food:hover,.item>summary>.delete-food:focus-visible{color:#a32a25;background:#fff0ef;border-color:#e6b7b4}.item>summary>.drag-food{flex:0 0 auto}

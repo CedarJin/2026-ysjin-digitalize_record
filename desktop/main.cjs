@@ -118,6 +118,12 @@ app.whenReady().then(async()=>{
   session.defaultSession.setPermissionRequestHandler((_w,_p,cb)=>cb(false));
   session.defaultSession.on('will-download',(_event,item)=>{let folder=app.getPath('downloads');if(mode==='study'&&studyPath){const organized=fs.existsSync(path.join(studyPath,'.app','workspace.json'));folder=path.join(studyPath,organized?'results/exports':'exports');fs.mkdirSync(folder,{recursive:true});}item.setSaveDialogOptions({title:'Save research file',defaultPath:path.join(folder,path.basename(item.getFilename()))});});
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+  win.webContents.on('before-input-event',(event,input)=>{
+    if(input.type!=='keyDown'||!(input.meta||input.control)||!['f','z'].includes(input.key.toLowerCase()))return;
+    // Deliver shortcuts to the review editor before Electron's native Edit menu.
+    event.preventDefault();
+    win.webContents.executeJavaScript(`document.dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({key:input.key,metaKey:input.meta,ctrlKey:input.control,shiftKey:input.shift,bubbles:true,cancelable:true})}))`).then(unhandled=>{if(unhandled&&input.key.toLowerCase()==='z')input.shift?win.webContents.redo():win.webContents.undo();}).catch(()=>{});
+  });
   win.webContents.on('will-navigate',(event,url)=>{if(!origin||new URL(url).origin!==origin)event.preventDefault();});
   win.on('close',event=>{if(!quitting){event.preventDefault();requestQuit();}});
   handle('recent-studies',()=>recents());

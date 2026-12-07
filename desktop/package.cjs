@@ -11,6 +11,7 @@ const validate=bundle=>execFileSync(path.join(root,'.venv/bin/python'),[
 packager({
   dir:__dirname, out:path.resolve(__dirname,'../dist/macos'),
   platform:'darwin', arch:'arm64', name:'Food Record',
+  electronZipDir:process.env.FOOD_RECORD_ELECTRON_ZIP_DIR||undefined,
   appBundleId:'org.foodrecord.desktop', appVersion:version,
   extendInfo:{LSMinimumSystemVersion:'13.0'},
   ignore:[/\/(smoke|package|.*-test)\.cjs$/],

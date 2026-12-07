@@ -1052,6 +1052,7 @@ class ReviewService:
             return {
                 "approval_blocking_codes": sorted(APPROVAL_BLOCKING_CODES),
                 "display_mode": display_mode,
+                "review_baseline": candidate.content if candidate and actor.role == "owner" else None,
                 "record_id": record_id,
                 "input_version": record.input_version,
                 "snapshot": snapshot,
