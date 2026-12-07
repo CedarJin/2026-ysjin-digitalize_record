@@ -62,7 +62,7 @@ The desktop app wraps this same Python package. It includes Python and a PDF ren
 
 ### Install the app
 
-This guide describes version **0.10.4**, an internal testing build for collaborators.
+This guide describes version **0.10.9**, an internal testing build for collaborators.
 
 Download the installer from the [v0.10.4 testing pre-release](https://github.com/CedarJin/2026-ysjin-digitalize_record/releases/tag/v0.10.4): choose **Food-Record-0.10.4-macOS-arm64.zip**, not the automatically generated Source code archive. A SHA-256 checksum file is provided alongside it. This is a testing preview; read the release notes for compatibility and pending validation.
 
@@ -113,6 +113,8 @@ Open the whole **My Study** folder. Organized studies require the current develo
 9. Use **Export CSV → Study backup → Save backup** for a verified backup. Recent studies provide quick reopening. Closing during processing offers safe handling of in-flight work; reopening does not silently restart paid requests.
 
 The work list has **All records**, **Processing**, and **Review days** views. Processing opens its queue automatically; recent batches remain in the study after restart. Record selections expand to whole participant/date review days. Selecting specific review days preserves that exact date scope for sending and export, even if a PDF contains several days. **Clear selection** removes the current scope. Returning to the list preserves search and filters within the current app session.
+
+In the food editor, drag **⠿** to reorder foods; dropping on the upper or lower half of another card places the selection before or after it. Select several food checkboxes to move them together, or choose **Move to recipe…**. Expand the destination food and drop on **Ingredients / recipe** to turn the selected foods into ingredients. Drag an ingredient onto **Drop an ingredient here** to separate it as a food; whole-recipe amounts are retained in notes and must be checked as intake amounts. **Delete food** is available on each card header. **⌘F** (Ctrl+F) searches food names, descriptions and ingredient names in the current review day. **⌘Z** undoes edits, including deletions and moves; **⇧⌘Z** redoes them. Up to 100 edits are retained while that review stays open, including after autosave; reopening a review starts a new undo history. **Cooking method** is optional and records how the dish was prepared; the ingredient list holds individual components and amounts.
 
 The owner computer can be off while collaborators review. Review and exports work offline; new AI extraction requires an internet connection and API billing. The application has no nutrient-database coding or automatic nutrient calculation.
 
