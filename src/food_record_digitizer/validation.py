@@ -34,6 +34,8 @@ VALIDATION_CODES = {
     "invalid_metadata_date",
     "date_conflict",
     "invalid_date",
+    "date_needs_confirmation",
+    "ingredient_relationship_needs_confirmation",
     "attachment_metadata_conflict",
     "source_incomplete",
     "no_items",
@@ -51,6 +53,8 @@ APPROVAL_BLOCKING_CODES = {
     "missing_source",
     "unverified_subject",
     "invalid_date",
+    "date_needs_confirmation",
+    "ingredient_relationship_needs_confirmation",
     "unresolved_day_membership",
 }
 
@@ -121,9 +125,32 @@ def validate_content(content: RecordContent, snapshot: dict) -> list[Issue]:
         add("subject_conflict", "subject", "The page subject differs from metadata.")
     # Find all evidence, including per-field references.
     payload = content.model_dump(mode="json")
-    item_ids = {item.item_id for item in content.items}
-    event_ids = {event.event_id for event in content.events}
-    day_ids = {day.day_id for day in content.days}
+    entities = {
+        entity[key]: entity
+        for group, key in [("items", "item_id"), ("events", "event_id"), ("days", "day_id")]
+        for entity in payload[group]
+    }
+
+    for item in payload["items"]:
+        for ingredient in item.get("ingredients", []):
+            entities[ingredient["item_id"]] = ingredient
+        if item.get("ingredient_relationship_needs_confirmation"):
+            add(
+                "ingredient_relationship_needs_confirmation",
+                item["item_id"],
+                "Confirm whether these entries are separate foods or ingredients of this food.",
+            )
+
+    def valid_inheritance(reference):
+        if reference in entities:
+            return True
+        entity_id, separator, field = reference.rpartition(".")
+        target = entities.get(entity_id, {}).get(field)
+        # AI output may identify the exact source field (e.g. item-1.amount).
+        # Accept only an existing Value field, never arbitrary paths or IDs.
+        return bool(
+            separator and isinstance(target, dict) and "normalized" in target and "evidence" in target
+        )
 
     def walk(value, path):
         if isinstance(value, dict):
@@ -135,7 +162,7 @@ def validate_content(content: RecordContent, snapshot: dict) -> list[Issue]:
                     "subject_id"
                     if path == "record.subject"
                     else "date"
-                    if path == "record.days[0].date"
+                    if path.startswith("record.days[") and path.endswith("].date")
                     else None
                 )
                 row = snapshot["metadata"].get(ref["record_id"], {})
@@ -150,9 +177,13 @@ def validate_content(content: RecordContent, snapshot: dict) -> list[Issue]:
                         "Value must match its authoritative metadata field.",
                     )
             if value.get("inherited_from"):
-                # Inheritance uses an entity ID; source is preserved on that entity.
-                if value["inherited_from"] not in item_ids | event_ids | day_ids:
-                    add("invalid_inheritance", path, "Inherited value references an unknown entity.")
+                # Keep both entity-level and explicit field-level provenance.
+                if not valid_inheritance(value["inherited_from"]):
+                    add(
+                        "invalid_inheritance",
+                        path,
+                        "Inherited value references an unknown entity or value field.",
+                    )
                 else:
                     add(
                         "inherited_value",
@@ -180,7 +211,15 @@ def validate_content(content: RecordContent, snapshot: dict) -> list[Issue]:
                 "Metadata date is not an ISO date; preserve its raw value.",
             )
             metadata_date = None
+    used_events = {item.event_id for item in content.items}
+    used_days = {event.day_id for event in content.events if event.event_id in used_events}
     for day in content.days:
+        if day.day_id in used_days and day.date_needs_confirmation:
+            add(
+                "date_needs_confirmation",
+                day.day_id,
+                "Date needs confirmation. Check the scan, or keep Unknown date if it cannot be determined.",
+            )
         if day.date.normalized and metadata_date and day.date.normalized != metadata_date:
             add("date_conflict", day.day_id, "Page date differs from metadata; check multi-day records.")
         if day.date.normalized:

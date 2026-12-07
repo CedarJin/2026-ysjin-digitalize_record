@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import hmac
 import json
 import os
 import secrets
 import socket
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -19,15 +19,26 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from . import db
+from . import db, desktop_sync
 from .backup import create_backup, restore_backup
+from .desktop_archive import inspect_archive
+from .desktop_attachments import previous_attachment_draft, stage_attachment
 from .desktop_export import export_archive
 from .desktop_import import commit_plan, preview_plan
+from .desktop_inputs import reserve_id, stage_proposals
 from .desktop_queue import DEFAULTS, DesktopQueue
-from .ingest import InputError, current_snapshot, read_metadata, split_id
+from .ingest import InputError, current_snapshot, digest
+from .research_export import research_csv
 from .review import DEFAULT_POLICY, ReviewError
 from .review_web import STATIC, create_app
+from .schemas import MANUAL_DRAFT_METHODS, Metadata
+from .study_layout import engine_path, organize
 from .workspace import Workspace
+
+
+class ArchiveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=4096)
 
 
 class Settings(BaseModel):
@@ -84,6 +95,7 @@ def identity(workspace):
             project_id=workspace.project_id,
             csrf=secrets.token_urlsafe(32),
             desktop=True,
+            study_path=str(workspace.root),
         )
 
 
@@ -113,6 +125,16 @@ def protected(app, capability):
 def study_app(workspace, capability):
     who = identity(workspace)
     app = create_app(workspace, desktop_identity=who)
+
+    @app.exception_handler(OSError)
+    async def file_operation_error(_request, _error):
+        return JSONResponse(
+            {
+                "error": "File operation failed. Check free space and Study folder permissions, then retry. Existing saved data remains available."
+            },
+            status_code=503,
+        )
+
     queue = DesktopQueue(workspace)
     app.state.queue = queue
     # Keep the mature review UI at /review; the new study dashboard owns /.
@@ -155,19 +177,65 @@ def study_app(workspace, capability):
 
     @app.get("/desktop/assets/{name}")
     def asset(name: str):
-        if name not in {"desktop.js", "desktop.css"}:
+        if name not in {"desktop.js", "desktop.css", "work_scope.js"}:
             raise InputError("Unknown asset")
         return FileResponse(STATIC / name)
+
+    @app.post("/desktop/organized-copy")
+    def organized_copy(body: ArchiveRequest):
+        destination = Path(body.path).expanduser().resolve()
+        if destination.is_relative_to(workspace.root):
+            raise InputError("Save the copy outside the current study folder.")
+        if destination.exists():
+            raise InputError("Choose a new folder for the organized copy. Your current study is unchanged.")
+        with queue.lock:
+            if queue.status()["active"] or queue.status()["queued"]:
+                raise InputError("Finish queued processing before saving an organized study copy.")
+            with tempfile.TemporaryDirectory(prefix="study-copy-") as temporary:
+                archive = Path(temporary) / "study.zip"
+                create_backup(workspace, archive)
+                restore_backup(archive, destination)
+                organize(destination)
+        return {"path": str(destination)}
+
+    @app.post("/desktop/study-name")
+    async def rename_study(request: Request):
+        body = await request.json()
+        name = str(body.get("name", "")).strip()
+        if not name or len(name) > 200:
+            raise InputError("Enter a study name of 1–200 characters.")
+        with workspace.factory.begin() as session:
+            session.get(db.Project, workspace.project_id).name = name
+        return {"name": name}
 
     @app.get("/desktop/state")
     def state():
         with workspace.factory() as s:
             name = s.get(db.Project, workspace.project_id).name
+        pending_import, pending_import_error = None, None
+        pointer = workspace.path / "desktop-current-import.json"
+        if pointer.exists():
+            try:
+                token = json.loads(pointer.read_text())["token"]
+                if (
+                    not isinstance(token, str)
+                    or len(token) != 40
+                    or any(c not in "0123456789abcdef" for c in token)
+                ):
+                    raise ValueError("Invalid import token")
+                if not (workspace.path / "desktop-imports" / token / "draft.json").is_file():
+                    raise ValueError("Missing import draft")
+                pending_import = token
+            except (OSError, ValueError, KeyError, TypeError):
+                pending_import_error = "The unfinished import could not be opened. Existing Study records are safe. Restore a verified backup to recover that import, or start a new import from the original files."
         return dict(
             name=name,
-            path=str(workspace.path),
+            sync_folder=desktop_sync.settings(workspace).get("folder"),
+            pending_import=pending_import,
+            pending_import_error=pending_import_error,
+            path=str(workspace.root),
             records=queue.records(),
-            queue=queue.status(),
+            queue={**queue.status(), "batches": queue.batch_history()},
             settings=settings(),
             has_key=bool(queue.key),
             csrf=who["csrf"],
@@ -183,14 +251,22 @@ def study_app(workspace, capability):
 
     @app.post("/desktop/process/preview")
     async def preview(request: Request):
-        return queue.preview((await request.json())["ids"])
+        body = await request.json()
+        return queue.preview(body["ids"], body.get("force") is True)
 
     @app.post("/desktop/process/start")
     async def process(request: Request):
         body = await request.json()
         if body.get("confirmed") is not True:
             raise InputError("Confirm the API processing scope and fees first.")
-        return queue.enqueue(body["ids"], settings(), body["versions"], body.get("retry_unknown", False))
+        return queue.enqueue(
+            body["ids"],
+            settings(),
+            body["versions"],
+            body.get("retry_unknown", False),
+            force=body.get("force") is True,
+            processing_tokens=body.get("processing_tokens"),
+        )
 
     @app.post("/desktop/process/pause")
     def pause():
@@ -230,12 +306,17 @@ def study_app(workspace, capability):
                     for n in range(1, doc["page_count"] + 1)
                 ],
             )
+            provenance = {"method": "manual_entry", "created_by": who["id"]}
+            prior = previous_attachment_draft(s, record, snapshot)
+            if prior:
+                content, previous_provenance = prior
+                provenance.update(previous_provenance)
             s.add(
                 db.Candidate(
                     record_pk=record.id,
                     input_version=record.input_version,
                     content=content.model_dump(mode="json"),
-                    provenance={"method": "manual_entry", "created_by": who["id"]},
+                    provenance=provenance,
                 )
             )
             record.state = "pending_review"
@@ -285,8 +366,14 @@ def study_app(workspace, capability):
     def resume():
         if not queue.key:
             raise InputError("Add your API key in Settings before resuming queued requests.")
-        queue.paused = False
-        return queue.status()
+        return queue.resume(settings()["base_url"])
+
+    @app.post("/desktop/sync-folder")
+    async def sync_folder(request: Request):
+        body = await request.json()
+        return desktop_sync.scan(
+            workspace, body.get("folder"), body.get("metadata"), body.get("reset_metadata") is True
+        )
 
     @app.post("/desktop/import/upload")
     async def upload(request: Request):
@@ -297,7 +384,7 @@ def study_app(workspace, capability):
         token = secrets.token_hex(20)
         directory = workspace.path / "desktop-imports" / token
         directory.mkdir(parents=True)
-        files, entries = [], []
+        descriptors = []
         for index, item in enumerate(uploads):
             if not item.filename.lower().endswith(".pdf"):
                 raise InputError("Only PDF sources are supported.")
@@ -306,15 +393,9 @@ def study_app(workspace, capability):
                 raise InputError("Each PDF must be valid and at most 32 MB.")
             name = f"file-{index}.pdf"
             (directory / name).write_bytes(payload)
-            source_id = Path(item.filename).stem
-            try:
-                split_id(source_id)
-            except ValueError:
-                source_id = "R" + hashlib.sha256(payload).hexdigest()[:12]
-            files.append(name)
-            entries.append(dict(file=name, filename=item.filename, source_id=source_id))
+            descriptors.append(dict(file=name, filename=item.filename))
         metadata = form.get("metadata")
-        rows = []
+        metadata_path = None
         if metadata and getattr(metadata, "filename", None):
             suffix = Path(metadata.filename).suffix.lower()
             if suffix not in {".csv", ".xlsx", ".json"}:
@@ -324,17 +405,86 @@ def study_app(workspace, capability):
             if len(payload) > 4 * 1024 * 1024:
                 raise InputError("Metadata must be at most 4 MB.")
             path.write_bytes(payload)
-            rows = [m.model_dump(mode="json") for m in read_metadata(path)]
-        existing = {r["record_id"] for r in rows}
-        for entry in entries:
-            rid, attachment = split_id(entry["source_id"])
-            if attachment is None and rid not in existing and not (metadata and getattr(metadata, "filename", None)):
-                rows.append(
-                    dict(record_id=rid, subject_id=None, date=None, data_type=None, timepoint=None, flag=None)
+            metadata_path = path
+        return stage_proposals(
+            workspace, directory, descriptors, metadata_path, metadata.filename if metadata_path else None
+        )
+
+    @app.post("/desktop/attachments/{record_id}")
+    async def add_attachment(record_id: str, request: Request):
+        form = await request.form(max_files=1, max_fields=4)
+        upload = form.get("file")
+        if upload and getattr(upload, "filename", None):
+            payload = await upload.read(32 * 1024 * 1024 + 1)
+            filename = Path(upload.filename).name
+        else:
+            payload = str(form.get("text", "")).encode("utf-8")
+            filename = "Attachment note.txt"
+        with queue.lock:
+            if queue.status()["active"] or queue.status()["queued"]:
+                raise InputError("Finish queued processing before adding attachments.")
+            record_metadata(record_id)
+            return stage_attachment(workspace, record_id, payload, filename, form.get("origin"))
+
+    @app.get("/desktop/metadata/{record_id}")
+    def record_metadata(record_id: str):
+        with workspace.factory() as session:
+            record = session.scalar(
+                select(db.Record).where(
+                    db.Record.project_id == workspace.project_id, db.Record.record_id == record_id
                 )
-                existing.add(rid)
-        (directory / "upload.json").write_text(json.dumps(dict(files=files)))
-        return dict(token=token, entries=entries, metadata=rows)
+            )
+            if not record:
+                raise InputError("Record not found.")
+            return {
+                "version": record.input_version,
+                "metadata": {
+                    **Metadata(record_id=record_id).model_dump(mode="json"),
+                    **current_snapshot(session, record)["metadata"].get(record_id, {}),
+                },
+            }
+
+    @app.post("/desktop/metadata/{record_id}/{action}")
+    async def change_metadata(record_id: str, action: str, request: Request):
+        body = await request.json()
+        with queue.lock:
+            if queue.status()["active"] or queue.status()["queued"]:
+                raise InputError("Finish queued processing before changing metadata.")
+            current = record_metadata(record_id)
+            if body.get("version") != current["version"]:
+                raise InputError("This record changed. Reload its metadata before continuing.")
+            if action == "preview":
+                metadata = Metadata.model_validate(
+                    {**current["metadata"], **body["metadata"], "record_id": record_id}
+                ).model_dump(mode="json")
+                token = secrets.token_hex(20)
+                directory = workspace.path / "desktop-imports" / token
+                directory.mkdir(parents=True)
+                (directory / "upload.json").write_text(
+                    json.dumps(
+                        {"files": [], "metadata_preview": metadata, "base_version": current["version"]}
+                    )
+                )
+                return {
+                    **preview_plan(workspace, directory, [], [metadata]),
+                    "token": token,
+                    "version": current["version"],
+                }
+            if action != "confirm":
+                raise InputError("Unknown metadata action.")
+            token = body.get("token", "")
+            if (
+                not isinstance(token, str)
+                or len(token) != 40
+                or any(c not in "0123456789abcdef" for c in token)
+            ):
+                raise InputError("Check the metadata changes again before saving.")
+            directory = workspace.path / "desktop-imports" / token
+            manifest = json.loads((directory / "upload.json").read_text())
+            metadata = manifest.get("metadata_preview", {})
+            if metadata.get("record_id") != record_id or manifest.get("base_version") != current["version"]:
+                raise InputError("The metadata preview is no longer current. Check it again.")
+            return commit_plan(workspace, directory, [], [metadata])
 
     @app.post("/desktop/import/{action}")
     async def import_action(action: str, request: Request):
@@ -343,19 +493,83 @@ def study_app(workspace, capability):
         if len(token) != 40 or any(c not in "0123456789abcdef" for c in token):
             raise InputError("Invalid import preview.")
         directory = workspace.path / "desktop-imports" / token
+        if action == "save-draft":
+            manifest = json.loads((directory / "upload.json").read_text())
+            if {e["file"] for e in body["entries"]} != set(manifest["files"]) or len(body["entries"]) != len(
+                manifest["files"]
+            ):
+                raise InputError("The import draft no longer matches its uploaded files.")
+            if len(json.dumps(body).encode()) > 4 * 1024 * 1024:
+                raise InputError("The import draft is too large to save.")
+            target = directory / "draft.json"
+            temporary = target.with_suffix(".tmp")
+            temporary.write_text(json.dumps(body))
+            os.replace(temporary, target)
+            pointer = workspace.path / "desktop-current-import.json"
+            pointer_temporary = pointer.with_suffix(".tmp")
+            pointer_temporary.write_text(json.dumps({"token": token}))
+            os.replace(pointer_temporary, pointer)
+            return {"saved": True}
+        if action == "reserve-id":
+            return {
+                "source_id": reserve_id(
+                    workspace, body.get("parent"), [e["source_id"] for e in body.get("entries", [])]
+                )
+            }
         if action == "preview":
-            return preview_plan(workspace, directory, body["entries"], body["metadata"])
+            report = preview_plan(workspace, directory, body["entries"], body["metadata"])
+            manifest_path = directory / "upload.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["checked"] = digest({"entries": body["entries"], "metadata": body["metadata"]})
+            manifest["checked_versions"] = report["versions"]
+            manifest["checked_revisions"] = report["revised_records"]
+            temporary = manifest_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(manifest))
+            os.replace(temporary, manifest_path)
+            return report
         if action != "confirm":
             raise InputError("Unknown import action.")
         with queue.lock:
             if queue.status()["active"] or queue.status()["queued"]:
                 raise InputError("Finish queued processing before changing study sources.")
-            return commit_plan(workspace, directory, body["entries"], body["metadata"])
+            manifest = json.loads((directory / "upload.json").read_text())
+            with workspace.factory() as session:
+                versions = {
+                    r.record_id: r.input_version
+                    for r in session.scalars(
+                        select(db.Record).where(db.Record.project_id == workspace.project_id)
+                    )
+                }
+            if (
+                manifest.get("checked") != digest({"entries": body["entries"], "metadata": body["metadata"]})
+                or manifest.get("checked_versions") != versions
+            ):
+                raise InputError(
+                    "The files, metadata or study changed. Check the import again before confirming."
+                )
+            if manifest.get("checked_revisions") and body.get("allow_update") is not True:
+                raise InputError("Confirm updating the listed existing records before importing.")
+            desktop_sync.check_snapshot(manifest)
+            result = commit_plan(workspace, directory, body["entries"], body["metadata"])
+            desktop_sync.remember_import(workspace, manifest, body["entries"], body["metadata"])
+            pointer = workspace.path / "desktop-current-import.json"
+            if pointer.exists() and json.loads(pointer.read_text()).get("token") == token:
+                pointer.unlink()
+            return result
+
+    @app.get("/desktop/import-draft/{token}")
+    def load_import_draft(token: str):
+        if len(token) != 40 or any(c not in "0123456789abcdef" for c in token):
+            raise InputError("Invalid saved import.")
+        path = workspace.path / "desktop-imports" / token / "draft.json"
+        if not path.is_file():
+            raise InputError("No saved import was found. Add the source files again.")
+        return json.loads(path.read_text())
 
     @app.get("/desktop/template")
     def template():
         return Response(
-            "record_id,subject_id,data_type,date,timepoint,flag\n",
+            "participant,date\n",
             media_type="text/csv",
             headers={"Content-Disposition": 'attachment; filename="metadata-template.csv"'},
         )
@@ -376,7 +590,7 @@ def study_app(workspace, capability):
                     )
                     .order_by(db.Candidate.created_at.desc())
                 )
-                if candidate:
+                if candidate and candidate.provenance.get("method") not in MANUAL_DRAFT_METHODS:
                     snapshot = current_snapshot(s, record)
                     meta = snapshot["metadata"].get(record.record_id, {})
                     records.append(
@@ -384,9 +598,7 @@ def study_app(workspace, capability):
                             record_id=record.record_id,
                             subject_id=meta.get("subject_id"),
                             date=meta.get("date"),
-                            status="manual_draft"
-                            if candidate.provenance.get("method") == "manual_entry"
-                            else "ai_draft",
+                            status="ai_draft",
                             input_version=record.input_version,
                             candidate_id=candidate.id,
                             content=candidate.content,
@@ -399,13 +611,20 @@ def study_app(workspace, capability):
         return Response(export_archive(records), media_type="application/zip")
 
     @app.get("/desktop/export/release/{release_id}")
-    def approved(release_id: str):
+    def approved(release_id: str, format: str = "archive"):
         with workspace.factory() as s:
             release = s.get(db.ReviewRelease, release_id)
             if not release or release.project_id != workspace.project_id:
                 raise InputError("Release not found.")
+            study_id = release.payload.get("study_id", release.project_id)
+            if format == "csv":
+                return Response(
+                    research_csv(release.payload["records"], study_id),
+                    media_type="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="food_records.csv"'},
+                )
             return Response(
-                export_archive(release.payload["records"], True, release.id),
+                export_archive(release.payload["records"], True, release.id, study_id),
                 media_type="application/zip",
                 headers={"Content-Disposition": f'attachment; filename="approved-{release.id}.zip"'},
             )
@@ -434,7 +653,8 @@ def main():
         if config.get("restore_from"):
             restore_backup(Path(config["restore_from"]), path)
         if config.get("create"):
-            Workspace.initialize(path, "study-" + secrets.token_hex(6), config["name"])
+            Workspace.initialize(path, "study-" + secrets.token_hex(6), config["name"], organized=True)
+        path = engine_path(path)
         raw = json.loads((path / "workspace.json").read_text())
         if raw.get("storage_version") != 1 or raw.get("database") != "sqlite":
             raise InputError("This app supports version 1 local SQLite studies only.")
@@ -475,13 +695,20 @@ def main():
 
         @app.get("/desktop/assets/{name}")
         def asset(name: str):
-            if name not in {"desktop.js", "desktop.css"}:
+            if name not in {"desktop.js", "desktop.css", "work_scope.js"}:
                 return Response(status_code=404)
             return FileResponse(STATIC / name)
 
         @app.get("/desktop/state")
         def state():
             return {"home": True}
+
+    @app.post("/desktop/inspect-archive")
+    def archive_type(body: ArchiveRequest):
+        try:
+            return inspect_archive(body.path)
+        except InputError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))

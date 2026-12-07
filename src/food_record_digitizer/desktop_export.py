@@ -8,10 +8,22 @@ import zipfile
 from openpyxl import Workbook
 from openpyxl.styles import Font
 
+from .research_export import research_csv
+
 
 def tables(records):
     result = {
-        name: [] for name in ("Records", "Food items", "Events", "Days", "Sources", "Evidence", "Issues")
+        name: []
+        for name in (
+            "Records",
+            "Food items",
+            "Ingredients",
+            "Events",
+            "Days",
+            "Sources",
+            "Evidence",
+            "Issues",
+        )
     }
     for r in records:
         rid = r["record_id"]
@@ -20,7 +32,7 @@ def tables(records):
             "Record ID": rid,
             "Status": r.get("status", "approved"),
             "Participant": r.get("subject_id"),
-            "Metadata date": r.get("date"),
+            "Review group date": r.get("date"),
         }
         result["Records"].append(
             {
@@ -31,6 +43,7 @@ def tables(records):
             }
         )
         events = {e["event_id"]: e for e in content["events"]}
+        days = {d["day_id"]: d for d in content["days"]}
 
         def flatten(obj, entity, kind):
             row = {**base, "Entity ID": entity}
@@ -71,11 +84,33 @@ def tables(records):
         for item in content["items"]:
             row = flatten(item, item["item_id"], "food")
             event = events.get(item["event_id"], {})
+            day = days.get(event.get("day_id"), {})
+            date = day.get("date", {})
+            row["Intake date"] = date.get("normalized")
+            row["Intake date raw"] = date.get("raw")
+            row["Intake date missing reason"] = date.get("missing_reason")
+            row["Date needs confirmation"] = day.get("date_needs_confirmation", False)
+            snapshot = r.get("snapshot", r.get("sources", {}))
+            source_ids = {e["source_record_id"] for e in item.get("evidence", [])}
+            row["Metadata dates"] = "; ".join(
+                sorted(
+                    {
+                        str(snapshot.get("metadata", {}).get(sid, {}).get("date"))
+                        for sid in source_ids
+                        if snapshot.get("metadata", {}).get(sid, {}).get("date")
+                    }
+                )
+            )
             for key in ("time", "meal_label"):
                 value = event.get(key, {})
                 row[key.replace("_", " ").title()] = value.get("normalized")
                 row[key.replace("_", " ").title() + " missing reason"] = value.get("missing_reason")
             result["Food items"].append(row)
+            for ingredient in item.get("ingredients", []):
+                ingredient_row = flatten(ingredient, ingredient["item_id"], "ingredient")
+                ingredient_row["Parent food ID"] = item["item_id"]
+                ingredient_row["Quantity basis"] = item.get("ingredient_basis", "unknown")
+                result["Ingredients"].append(ingredient_row)
         for kind, key, ident in (("Events", "events", "event_id"), ("Days", "days", "day_id")):
             for obj in content[key]:
                 result[kind].append(flatten(obj, obj[ident], kind))
@@ -87,6 +122,11 @@ def tables(records):
                     "Record ID": rid,
                     "Source ID": sid,
                     "Role": doc["role"],
+                    "Original filename": doc.get("original_filename"),
+                    "Study source file": doc.get("managed_file"),
+                    "Attachment origin": doc.get("attachment_original", {}).get("origin"),
+                    "Attachment added at": doc.get("attachment_original", {}).get("added_at"),
+                    "Original attachment SHA256": doc.get("attachment_original", {}).get("sha256"),
                     "Pages": doc["page_count"],
                     "SHA256": doc["sha256"],
                 }
@@ -105,7 +145,9 @@ def column_meaning(column):
         "Record ID": "Stable source record identifier; use with entity IDs when joining tables.",
         "Status": "ai_draft, manual_draft or approved; drafts are not approved research data.",
         "Participant": "Participant identifier from authoritative metadata.",
-        "Metadata date": "Intake date from metadata; blank means unavailable, not an inferred date.",
+        "Review group date": "Original assignment date; use Intake date for food-level research analysis.",
+        "Intake date": "Effective intake date after review corrections; blank means unknown.",
+        "Metadata dates": "Original source metadata dates, retained separately from corrected intake dates.",
         "Entity ID": "Identifier within this record and entity type.",
         "Event Id": "Join to Events using Record ID and Event Id.",
         "Day Id": "Join to Days using Record ID and Day Id.",
@@ -121,6 +163,11 @@ def column_meaning(column):
         "Region": "Human-readable location on the scanned page.",
         "Transcription": "Original text supporting the field.",
         "Role": "Source document role: main or attachment.",
+        "Original filename": "Original input filename before the app assigned a source ID.",
+        "Study source file": "Managed copy path relative to the owner study sources folder. Original source bytes are also identified by SHA256.",
+        "Attachment origin": "participant_material or researcher_note; distinguishes original participant material from later researcher explanation.",
+        "Attachment added at": "UTC time the attachment was staged by the study owner.",
+        "Original attachment SHA256": "SHA-256 of the original attachment bytes before PDF conversion.",
         "SHA256": "Source file SHA-256 digest for content verification.",
         "Time": "Recorded time, independent of meal label; blank remains unknown.",
         "Meal Label": "Recorded meal label, independent of time; blank remains unknown.",
@@ -141,7 +188,7 @@ def column_meaning(column):
     return f"{column}: structured field from records.json; blank indicates no value."
 
 
-def export_archive(records, approved=False, release_id=None):
+def export_archive(records, approved=False, release_id=None, study_id=""):
     data = tables(records)
     book = Workbook()
     book.remove(book.active)
@@ -187,6 +234,7 @@ def export_archive(records, approved=False, release_id=None):
     book.save(excel)
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("food_records.csv", research_csv(records, study_id))
         archive.writestr("records.xlsx", excel.getvalue())
         archive.writestr("records.json", json.dumps(records, ensure_ascii=False, indent=2))
         archive.writestr(

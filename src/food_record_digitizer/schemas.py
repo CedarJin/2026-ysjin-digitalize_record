@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from datetime import date as Date
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+MANUAL_DRAFT_METHODS = {"manual_entry", "manual_attachment_update", "manual_entry_required"}
 
 
 class Model(BaseModel):
@@ -81,9 +84,9 @@ def unknown() -> Value:
     return Value(missing_reason="not_recorded")
 
 
-class FoodItem(Model):
+class FoodFields(Model):
     item_id: str = Field(min_length=1)
-    event_id: str
+    food_name: Value = Field(default_factory=unknown)
     description: Value = Field(default_factory=unknown)
     amount: Value = Field(default_factory=unknown)
     unit: Value = Field(default_factory=unknown)
@@ -96,6 +99,45 @@ class FoodItem(Model):
     evidence: list[Evidence] = Field(min_length=1)
     notes: str = ""
 
+    @model_validator(mode="before")
+    @classmethod
+    def inherit_row_evidence(cls, data):
+        """Recover omitted field evidence only when its raw text occurs in this row.
+
+        Do not borrow evidence from a parent recipe, another food, or a whole page.
+        The original provider response remains unchanged in the extraction archive.
+        """
+        if not isinstance(data, dict):
+            return data
+        result = dict(data)
+
+        def text(value):
+            return " ".join(value.casefold().split()) if isinstance(value, str) else ""
+
+        for name, field in cls.model_fields.items():
+            value = data.get(name)
+            if field.annotation is not Value or not isinstance(value, dict):
+                continue
+            if (
+                value.get("normalized") is None
+                or value.get("evidence")
+                or value.get("inherited_from")
+                or value.get("metadata_reference")
+            ):
+                continue
+            raw = text(value.get("raw"))
+            if not raw:
+                continue
+            matches = [
+                e
+                for e in data.get("evidence", [])
+                if isinstance(e, dict)
+                and re.search(r"(?<!\w)" + re.escape(raw) + r"(?!\w)", text(e.get("transcription_raw")))
+            ]
+            if matches:
+                result[name] = {**value, "evidence": deepcopy(matches)}
+        return result
+
     @model_validator(mode="after")
     def quantity_range(self):
         if self.quantity is not None and self.amount.normalized is None:
@@ -105,9 +147,23 @@ class FoodItem(Model):
         return self
 
 
+class Ingredient(FoodFields):
+    original_event_id: str | None = None
+
+
+class FoodItem(FoodFields):
+    event_id: str
+    recipe: Value = Field(default_factory=unknown)
+    recipe_yield: Value = Field(default_factory=unknown)
+    ingredient_basis: Literal["whole_recipe", "consumed_portion", "unknown"] = "unknown"
+    ingredients: list[Ingredient] = Field(default_factory=list)
+    ingredient_relationship_needs_confirmation: bool = False
+
+
 class RecordDay(Model):
     day_id: str
     date: Value = Field(default_factory=unknown)
+    date_needs_confirmation: bool = False
 
 
 class EatingEvent(Model):
@@ -152,7 +208,10 @@ class RecordContent(Model):
         for name, values in [
             ("days", [v.day_id for v in self.days]),
             ("events", [v.event_id for v in self.events]),
-            ("items", [v.item_id for v in self.items]),
+            (
+                "items and ingredients",
+                [v.item_id for v in self.items] + [g.item_id for v in self.items for g in v.ingredients],
+            ),
             ("pages", [(v.source_record_id, v.page_number) for v in self.pages]),
         ]:
             if len(values) != len(set(values)):

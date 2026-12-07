@@ -65,3 +65,46 @@ dialog{border-radius:5px;box-shadow:0 10px 40px #26313d20}dialog::backdrop{backg
 .metadata-banner dt { color: var(--muted); font-size: 11px; }
 .metadata-banner dd { margin: 3px 0 0; font-size: 13px; overflow-wrap: anywhere; }
 .metadata-note { font-size: 12px; margin: 8px 0 0; overflow-wrap: anywhere; }
+
+.review-validation{padding:12px 20px;color:#82382d;background:#fff3ed;border-left:3px solid #ab624b;margin:8px 20px}#save-error{margin:8px 20px}#review-progress{font-size:13px}#review-finished{border-left:3px solid #285c65}
+
+.desktop-shell{display:block}.desktop-header{display:flex;justify-content:space-between;align-items:center;gap:20px;padding:16px 32px;background:#fff;border-bottom:1px solid var(--line)}.desktop-header strong{font:600 22px Georgia,serif}.desktop-header nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.desktop-header nav>a{display:inline-block;padding:9px 14px;border:1px solid var(--line);border-radius:5px;text-decoration:none;color:var(--ink);background:white}.study-tools{position:relative}.study-tools>nav{position:absolute;right:0;z-index:20;display:grid;gap:6px;min-width:220px;padding:12px;background:white;border:1px solid var(--line);box-shadow:0 5px 18px #20342a18}.desktop-shell .topline{height:50px}.desktop-shell main{min-width:0}.desktop-shell .review-workspace{height:calc(100vh - 235px)}
+
+@media(min-width:900px){.review-workspace{min-height:0}.source-pane,.editor-pane{min-height:0}}
+.desktop-dragging::after{content:'Drop a review ZIP or records folder';position:fixed;inset:12px;z-index:1000;display:grid;place-content:center;border:3px dashed #285c65;border-radius:8px;background:#f2f7f4ed;font-size:24px;pointer-events:none}#desktop-drop-status{position:fixed;left:20px;right:20px;bottom:20px;z-index:2000;background:#fff5ee;color:#6f3528;border:1px solid #b86f51;padding:16px;box-shadow:0 3px 14px #0002}#desktop-drop-status button{margin-left:16px}
+
+.date-toolbar {display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:12px 0;border-block:1px solid var(--border,#d8dfe5);margin:12px 0;}
+.date-toolbar label {display:flex;align-items:center;gap:6px;}
+.date-toolbar input[type=date] {width:160px;}
+.date-context {padding:7px 0;font-size:14px;}
+.date-context span {color:#647080;margin-left:8px;}
+.item summary input[type=checkbox] {flex:none;width:18px;height:18px;}
+.date-toolbar label {flex-direction:row;font-weight:400;margin:0;}
+.date-toolbar input[type=checkbox] {width:18px;height:18px;margin:0;}
+.date-time-label {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;}
+.date-time-label input {min-width:0;width:100%;}
+@media(max-width:1000px){.date-time-label {grid-template-columns:1fr;}}
+
+.recipe-panel{margin:18px 0;padding:16px;border:1px solid var(--line,#d9e0e5);border-radius:4px;background:#fafbfc}.recipe-panel>summary{font-weight:600;cursor:pointer}.ingredient{margin:14px 0;padding:14px;border-left:3px solid #bac9d2;background:white}.ingredient h4{margin:0 0 12px}.ingredient .toolbar{margin-top:12px}
+
+.item > summary {flex-wrap:wrap}.item > summary > .item-number {flex:0 0 auto}.item > summary > .item-summary-text {flex:1 1 170px;min-width:0}
+
+/* Compact review workspace: preserve the scan and the current food in view. */
+.review-header{padding:12px 20px;gap:12px}.review-header h1{font-size:22px;margin:4px 0}.review-header p{margin:4px 0;font-size:13px}.review-header .actions{gap:8px}.metadata-banner{padding:10px 14px}.metadata-banner dl{gap:6px 16px}.metadata-banner dt{font-size:11px}.metadata-banner dd{font-size:14px}.source-controls{padding:8px 12px}.editor-scroll{padding:14px}.item{margin:8px 0}.item>summary{padding:10px;gap:8px}.item-body{padding:12px}.compact-food-fields{flex:1 1 380px;display:grid;grid-template-columns:minmax(120px,2fr) repeat(4,minmax(55px,1fr));gap:6px}.compact-food-fields label{font-size:11px;margin:0;min-width:0}.compact-food-fields input{width:100%;min-width:0;padding:7px;font-size:14px}.compact-food-fields small{grid-column:1/-1;font-size:12px;color:var(--muted)}.item>.item-body .field{margin-bottom:10px}.issue button{margin:4px}.issue small{display:block}.review-header .save-status{font-size:12px}
+
+.work-views{display:flex;gap:24px;margin:0 0 20px;border-bottom:1px solid #d8dee5}.work-views a{padding:10px 0;color:#526171;text-decoration:none}.work-views a[aria-current="page"]{font-weight:600;color:#254b68;border-bottom:3px solid #254b68}
+
+#toast button{margin-left:12px;background:transparent;color:inherit;border-color:currentColor;padding:4px 8px}
+
+/* Completed source checks leave the scan visible; editing remains available. */
+.page-check.is-checked{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 12px;min-height:30px}
+.page-check-summary{font-size:12px;color:var(--muted)}
+.page-check.is-checked #page-details{padding:3px 8px;margin:0;font-size:12px}
+
+.review-changed{background:#fff3cd;border-left:4px solid #b77900;padding:10px}.review-added{background:#e5f5e9;border-left:4px solid #27834b;padding:10px}.review-before{font-size:13px;margin:6px 0;color:#594417}.review-before p{white-space:pre-wrap;overflow-wrap:anywhere}#inspection-banner{display:block}
+
+.drag-food{cursor:grab;font-size:24px;padding:4px 10px;touch-action:none}.drag-food:active{cursor:grabbing}.food-drop{border:2px dashed #82958a;padding:12px;margin:10px 0;border-radius:8px;color:#435b50}.drop-active{outline:3px solid #31795e;background:#e9f5ef!important}.food-find{position:static;background:var(--panel,#fff);padding:10px}.food-find label{flex:1}.food-find input{width:100%}details.item[hidden]{display:none}.ingredient[draggable=true] h4{cursor:grab}.item>summary .danger{border:1px solid #b43c36;color:#a32a25;background:#fff0ef}
+
+.food-find[hidden],.food-drop[hidden]{display:none}.item>summary{flex-wrap:wrap}.recipe-panel>summary{font-weight:600}
+
+.item>summary>.delete-food{margin-left:auto;padding:4px 7px;font-size:11px;min-height:26px;color:var(--muted);border:1px solid transparent;background:transparent;flex:0 0 auto}.item>summary>.delete-food:hover,.item>summary>.delete-food:focus-visible{color:#a32a25;background:#fff0ef;border-color:#e6b7b4}.item>summary>.drag-food{flex:0 0 auto}

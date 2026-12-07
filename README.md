@@ -4,7 +4,7 @@ Turn handwritten food-record PDFs into structured, evidence-linked data, with hu
 
 The intended workflow is:
 
-**PDFs + metadata → AI drafts → offline human review → owner approval → frozen research release**
+**PDFs + metadata → AI drafts → human review → owner approval → research CSV**
 
 The study owner keeps the main workspace on their computer. Collaborators receive ZIP packages, review on their own computers, and return result ZIPs. No shared server is required, and the owner's computer does not need to stay on while collaborators review.
 
@@ -58,39 +58,63 @@ The app starts a private service bound only to the local computer, with a fresh 
 
 ## macOS desktop app — Apple Silicon preview
 
-The desktop app wraps this same Python package. It includes Python and a PDF renderer; end users do **not** need Terminal, Homebrew, Node.js, or a Python installation. This build targets Apple Silicon (including M1) and macOS 13 or newer. It is an internal, unsigned preview, not a signed/notarized public release. Intel Macs are not supported by this build.
+The desktop app wraps this same Python package. It includes Python and a PDF renderer; end users do **not** need Terminal, Homebrew, Node.js, or a Python installation. This build targets Apple Silicon (including M1) and macOS 13 or newer. It is an internal preview with ad-hoc integrity signing, without an Apple Developer ID signature or notarization. Intel Macs are not supported by this build.
 
 ### Install the app
 
-Download the installer from the [v0.5.1 testing pre-release](https://github.com/CedarJin/2026-ysjin-digitalize_record/releases/tag/v0.5.1): choose **Food-Record-0.5.1-macOS-arm64.zip**, not the automatically generated Source code archive. A SHA-256 checksum file is provided alongside it. This is a testing preview; read the release notes for compatibility and pending validation.
+This guide describes version **0.10.9**, an internal testing build for collaborators.
+
+Download the installer from the [v0.10.9 testing pre-release](https://github.com/CedarJin/2026-ysjin-digitalize_record/releases/tag/v0.10.9): choose **Food-Record-0.10.9-macOS-arm64.zip**, not the automatically generated Source code archive. A SHA-256 checksum file is provided alongside it. This is a testing preview; read the release notes for compatibility and pending validation.
 
 1. Unzip the **installer ZIP**.
 2. Drag **Food Record.app** into **Applications** and open it.
-3. This internal build is unsigned and unnotarized. If macOS reports an unidentified developer, use **System Settings → Privacy & Security → Open Anyway** only after confirming the installer came from your trusted study owner. See [Apple's opening-app guidance](https://support.apple.com/en-us/102445). Report other launch errors rather than disabling system-wide protection.
+3. This internal build is ad-hoc signed and unnotarized. If macOS reports an unidentified developer and offers an override, use **System Settings → Privacy & Security → Open Anyway** only after confirming the installer came from your trusted study owner. See [Apple's opening-app guidance](https://support.apple.com/en-us/102445). If macOS says the app is damaged or offers no override, report the message and stop; do not disable system-wide protection. Ad-hoc signing does not guarantee acceptance by Gatekeeper.
 
 ### Start with your own data
 
-**A new researcher does not need an existing workspace, database or specially arranged input folder.** Enter a study name and click **Create study**, then choose a new folder such as `Documents/My Nutrition Study`. The app creates `workspace.json`, `records.db` and its managed source storage automatically. Use **Add records** to import your existing PDFs and metadata from wherever they are currently stored.
+The workflow below describes **version 0.10.3**, including shared record selections, processing progress, simplified review, and multi-reviewer package allocation.
+
+**A new researcher does not need an existing workspace, database or specially arranged input folder.** Choose **Start a new study** and select a new study folder such as `Documents/My Nutrition Study`. The app creates its internal files. Then drop the folder containing your scans and metadata onto the app, or use **Choose folder** / **Choose files**. Your original files stay in place.
 
 | What you have | Use this entry point |
 | --- | --- |
-| Your own PDFs and metadata, but no study yet | **Create study**, then **Add records** |
-| A study previously created by this app or the package | **Open study**; select the whole folder containing `workspace.json` |
-| An assigned reviewer ZIP from a colleague | **Open review package**; do not unzip the review ZIP |
-| A full study backup ZIP | **Restore backup** into a new folder |
+| Your own scans and metadata | **Start a new study**, then **Add records** |
+| An existing study | **Continue a study**; choose the whole study folder containing `workspace.json` |
+| An assigned reviewer ZIP | Drop the ZIP onto the open app, or choose **Review a package**; keep the ZIP intact |
+| A full study backup ZIP | Drop the ZIP onto the app, or choose **Restore backup**; restore into a new folder |
 
-You do not need the original developer's workspace or research data. A raw PDF folder is not an existing study. Reviewers receive the app installer and their assigned review ZIP, not the owner's database or API key.
+### Study folder organization
+
+New desktop studies use this structure automatically:
+
+```text
+My Study/
+  workspace.json
+  data/sources/             # scans, attachments and original metadata
+  results/extractions/     # saved AI responses and run provenance
+  results/exports/         # default location for downloaded research tables/ZIPs
+  results/review-packages/ # issued tasks and returned review results
+  backups/
+  .app/                    # hidden database, settings, staging and caches
+```
+
+Open the whole **My Study** folder. Organized studies require the current development build; earlier internal installers do not support this container layout. Existing studies still open in their original layout. To reorganize one, finish processing, then choose **Settings → Study folder → Save organized copy** and select a new folder. The app opens the copy; the original is unchanged. No records are reprocessed. Keep the whole study folder together when moving it. **Home** returns to the task chooser.
 
 ### Owner and reviewer workflow
 
-1. Open **Food Record.app**. Choose **Create study**, enter a name and choose a new folder. For an existing package workspace, use **Open study** and select the folder containing `workspace.json`. The app backs up an older workspace before adding desktop state. Keep one writable instance per study; do not open the same study simultaneously in the CLI/web server or a cloud-synced shared folder.
-2. Choose **Add records**. Select one or many PDFs and optional CSV/XLSX/JSON metadata. Download the CSV template if needed. In the association list, assign a main file an ID such as `R0001` and its clarifications `R0001-A1`, `R0001-A2`, etc. Edit participant/date metadata, check the import report, then import. Original filenames are unchanged. Unknown dates may remain blank. Metadata without a PDF does not become a review task. Importing does not call AI.
-3. Select records and choose **Process selected**. The confirmation shows how many current drafts will be reused and how many records/pages require paid requests. **Existing candidates for the current input version are reused even if the default model changed.** Opening or reopening a study never starts processing. For new extraction, configure the API key and model in **Settings**. The saved key is encrypted with macOS Keychain protection outside the study. No key is needed to review existing drafts.
-4. **Pause queue** stops new dispatches; already sent requests finish and are saved. After interruption, queued work stays paused. Unknown remote outcomes require explicit retry confirmation because they may already have incurred charges. **Select failed** excludes unknown-outcome requests. Timings appear per record. **Edit manually** creates a baseline without an AI request when readable sources and participant metadata are present.
-5. Open **Review & collaboration**. Review complete participant/date groups, compare scans with food items, and edit time and label independently. Start your review, check every page, then submit. Approve only after required reviews are complete. **Edit review** reopens your submitted review; current approval is withdrawn and prior frozen releases remain unchanged.
-6. Use **Export** for selected or all draft baselines, or preview approved days and create a frozen release. Archives contain XLSX, CSV and full JSON. The workbook separates food items, events, days, sources, issues and evidence. Blank values retain missing reasons; one-to-many evidence does not duplicate food rows. Original draft exports do not incorporate later human edits; approved releases contain the approved review results.
-7. For collaborators, register an offline reviewer under **People & policy**, select days, and choose **Export review packages**. Set **days per package**; whole review units stay together. Downloaded task packages include the reviewer name. The collaborator opens the ZIP through **Open review package** in the same Mac app, works offline without a key or account, submits each day, and exports the result ZIP. They can reopen and revise submitted reviews. Import returns in **Offline packages**; duplicate/stale/conflicting returns follow the package's existing review rules and do not automatically approve data.
-8. Use **Export → Save backup** to save a verified study backup. **Restore backup** on the start screen restores into a new folder. Recent studies appear on the start screen. Closing while processing offers **Keep processing** or **Stop after current requests**; forced termination never silently restarts requests.
+1. Create or continue a study. The app keeps its database and source copies together in the selected study folder; no shared server is required.
+2. In **Add records**, use **Choose PDF folder** and select metadata separately below, or choose individual PDFs. **Choose combined folder** imports a folder containing both PDFs and metadata. **Choose different files** returns from the association preview; unfinished associations remain resumable. Scans without usable IDs receive sequential IDs such as `R0001`; later batches continue the sequence. Check the file associations before importing. The app retains original filenames and flags matching existing sources. You can leave an unfinished import and resume it later.
+3. Metadata may contain only `participant,date`. Other fields are optional, and unknown dates may remain blank. If several scans cannot be uniquely matched to metadata rows, select the corresponding scan for each row; row order is not assumed. Metadata rows without a PDF do not become review tasks. Use **Edit metadata** later to correct values; the preview identifies affected reviews. Existing transcription is reused without an AI request when sources are unchanged.
+4. Select records and choose **Process selected**. The confirmation shows current drafts reused and records/pages requiring paid requests. Existing candidates for the current input version are reused. Configure a key and model in **Settings** for new extraction. **Save settings** also saves a newly entered key; a blank key field keeps the saved key. Confirm the status reads **API key: saved**. Select the endpoint assigned to your OpenAI project; US regional projects use `https://us.api.openai.com/v1`, and EU regional projects use `https://eu.api.openai.com/v1`. Desktop settings are separate from a repository `.env` file. The key is encrypted with macOS Keychain protection outside the study. Opening a study never starts AI processing. **Pause** stops new dispatches while in-flight requests finish; **Resume** continues queued work. Unknown remote outcomes require a separate retry confirmation.
+5. Use **More → Add attachment** beside a record for a PDF, PNG/JPEG or typed text. You can drop one PDF or image directly into the attachment form. Identify it as participant material or a researcher note. The app assigns `R0001-A1`, `R0001-A2`, etc., preserves original content, and prepares readable PDF views for images/text. Check the impact preview before importing. Manual drafts are labeled separately from AI drafts; an empty manual draft does not count as an AI extraction and will not be skipped when you explicitly choose processing. Added attachments require renewed review; old AI drafts have not interpreted them. Choose **Edit manually** to retain compatible previous transcription and check new attachments yourself, or explicitly process the updated record. Adding an attachment does not call AI.
+6. In **Work list → Review days**, choose **Review** or **Continue review** to edit a complete participant/date group; **Preview** stays read-only. Compare scans with food items, edit time and meal label separately, and check each source page using the controls beside it. **Complete review & next** saves and submits before opening the next eligible day. Failures remain on the current day. You can return to a submitted review and choose **Edit review**; approval is withdrawn when necessary, while frozen downloads stay unchanged.
+7. Use **Export CSV** for approved human-reviewed results. The app explains which days still need approval. The default download is **food_records.csv**, with one row per consumed food. Use **Detailed archive** for XLSX, ingredient tables, JSON, source evidence and audit details. **Original AI drafts** is a secondary download and excludes manual drafts and later human edits.
+8. For collaborators, select review days and choose **Send for review**. Select or add a reviewer, then choose **Create review package**. Assignments are created automatically. You can select the next 100 unassigned days (or another quantity), with an option to include days assigned to other reviewers for independent review. The default is one ZIP for the selected records. Splitting into smaller ZIPs is optional; whole review units stay together. Task filenames include the reviewer name. The collaborator drops the task ZIP onto the app, reviews without an API key or account, submits each day, and downloads results to return. Reopening the same ZIP resumes local progress. If they revise a submission, they must submit again and download a new result ZIP; an earlier downloaded ZIP does not update itself. Import returned results under **Review packages**. Returns do not automatically approve data.
+9. Use **Export CSV → Study backup → Save backup** for a verified backup. Recent studies provide quick reopening. Closing during processing offers safe handling of in-flight work; reopening does not silently restart paid requests.
+
+The work list has **All records**, **Processing**, and **Review days** views. Processing opens its queue automatically; recent batches remain in the study after restart. Record selections expand to whole participant/date review days. Selecting specific review days preserves that exact date scope for sending and export, even if a PDF contains several days. **Clear selection** removes the current scope. Returning to the list preserves search and filters within the current app session.
+
+In the food editor, drag **⠿** to reorder foods; dropping on the upper or lower half of another card places the selection before or after it. Select several food checkboxes to move them together, or choose **Move to recipe…**. Expand the destination food and drop on **Ingredients / recipe** to turn the selected foods into ingredients. Drag an ingredient onto **Drop an ingredient here** to separate it as a food; whole-recipe amounts are retained in notes and must be checked as intake amounts. **Delete food** is available on each card header. **⌘F** (Ctrl+F) searches food names, descriptions and ingredient names in the current review day. **⌘Z** undoes edits, including deletions and moves; **⇧⌘Z** redoes them. Up to 100 edits are retained while that review stays open, including after autosave; reopening a review starts a new undo history. **Cooking method** is optional and records how the dish was prepared; the ingredient list holds individual components and amounts.
 
 The owner computer can be off while collaborators review. Review and exports work offline; new AI extraction requires an internet connection and API billing. The application has no nutrient-database coding or automatic nutrient calculation.
 
@@ -177,7 +201,11 @@ R0002,P002,hab,,baseline,
 
 Keep identifiers as text, including leading zeros. XLSX uses the first worksheet; CSV uses UTF-8. JSON accepts a single object or a list of objects. Duplicate IDs, unexpected columns, and malformed rows are rejected rather than silently discarded. An attachment does not require its own metadata row; if supplied, its metadata is retained.
 
-**Participant and intake date follow metadata.** Records for the same participant and known date are reviewed together. If the date is absent or invalid, it remains unknown: the page shows **Date unknown**, and the structured date is `null`. You do not have to invent or confirm a date. Undated source days remain separate review units so unrelated records are not merged. Missing participant identifiers still need attention.
+**Participant follows metadata; intake dates are proposed from the scan.** Explicit dates on different pages are grouped together, while different dates on one page remain separate. A single undated source day can use its metadata date as a default. Relative, conflicting or illegible dates show **Date needs confirmation**. Entirely absent dates remain **Unknown date** (`null`), and undated source days are not merged across records.
+
+In **Food items**, edit **Date**, **Time** and **Label** independently. Select multiple items to apply a date together, or choose **Keep Unknown date**. Confirm uncertain dates against the scan; do not invent dates that cannot be determined. Page checks cover the items in the current review, not every day printed on the scan. Source-page buttons group the current review’s food evidence by date.
+
+Date corrections stay with the existing assignment so online and offline review history remains intact; they do not silently move food into another reviewer’s task. Use **Intake date** (Excel) or `intake_date` (CSV) for analysis and grouping across returned reviews. **Review group date** records the original assignment date. Original metadata and AI drafts are retained. Both the study owner and offline reviewer need version 0.7.0 to edit and return dates; older packages can be opened in the new app. New source-date grouping can supersede affected old assignments while preserving their saved history.
 
 Metadata-only records with no PDFs remain in the import report but do not appear in the review queue or review packages. If a record has a PDF but a specifically listed attachment is missing, that missing evidence still needs attention.
 
@@ -288,10 +316,10 @@ In **People & policy**:
 
 ## 6. Export offline review packages
 
-1. Open **Day review queue** and select the units to assign.
-2. Click **Export review packages**, choose a reviewer, and set **Days per package**.
-3. Click **Create review packages**.
-4. Under **Offline packages**, use **Download review package** and send the ZIP to that reviewer through your study's chosen file-sharing channel.
+1. Open **Review days**, select the days, and click **Send for review**.
+2. Choose a reviewer, or add their name and email in the same dialog. To fill a new batch, use **Select unassigned days** (default 100; adjustable).
+3. Click **Create review package**. All selected days go into one ZIP by default; **Split into smaller ZIP files (optional)** lets you choose review days per ZIP. The app creates assignments and packages together. Existing eligible assignments or packages are reused.
+4. Download the ZIP files from **Ready to send** and send them through your study's chosen file-sharing channel. Saved downloads remain available under **Review packages**; no email is sent automatically.
 
 The package-size parameter counts complete review units, not food items or PDFs. A known participant/date unit includes all its records and attachments; undated units are kept separate. For example, 23 selected units with a package size of 10 produce packages of 10, 10, and 3. Filenames include the reviewer's name and a package identifier.
 
@@ -338,11 +366,11 @@ Use the same explicit workspace on later runs to resume that work.
 
 ## 8. Import reviews, approve, and export research data
 
-1. In **Offline packages → Import returned results**, select the returned result ZIP.
+1. In **Review packages → Import returned results**, select the returned result ZIP.
 2. Check its receipt. **Accepted for comparison** means the review was received, not that the data is approved.
-3. Open the corresponding unit and inspect submissions in **Review & decisions**. Compare independent reviews and record an adjudication when needed.
+3. Open the corresponding unit and inspect submissions in **Review & help**. Compare independent reviews and record an adjudication when needed.
 4. Once the required current reviews and checks are complete, use **Approve for research** (or **Approve selected** in the queue).
-5. Select approved units and click **Create release**. Download the **CSV + JSON archive**, also available under **Research releases**.
+5. Select days and choose **Export CSV**. Check the included approved days and excluded days, then prepare and download the CSV. A fixed copy is saved; **Detailed archive** retains full provenance. Later edits do not alter earlier exports.
 
 Repeated import of the same result is detected. Outdated inputs/tasks require a new review. If a task has a different returned result, both versions are retained for comparison rather than silently overwriting the first.
 
@@ -457,3 +485,50 @@ python -m ruff check src tests
 ```
 
 Tests use synthetic sources and mock providers, without billable AI calls. `requirements-tested.txt` records tested dependencies. Start with a small study-specific pilot and check legibility, transcription quality, and the complete review/return/release workflow before processing a large dataset.
+
+
+### Recipes and research CSV (0.8.0)
+
+A consumed dish is one food item. Its recipe ingredients are nested under that food, not counted as additional intake. **Food / beverage** is a short recorded name; **Description** holds extra recorded details. Older results retain their original descriptions and are not reprocessed automatically.
+
+In **Food items**, click **Move to recipe** beside an entry, choose the food it belongs to, and confirm. For several entries, select them and use **Move to recipe…** above the list. No written reason is required. Ingredient quantity basis can be checked later in the recipe; new recipes start as **Not known**, while existing recipes retain their setting. Edit ingredients under **Recipe / ingredients**. The parent food's amount always describes the eaten portion. Recipe yield and ingredient amounts remain separate; the app does not calculate consumed ingredient weights.
+
+Use **Separate food item** to undo an ingredient relationship. Whole-recipe or unknown-basis amounts are retained in a note and the new food's intake amount is cleared for verification. Confirm ambiguous relationships with **Keep as a separate food**, or move the entry into the appropriate recipe. Recipe-only pages do not imply consumption. Only source-supported recipes are extracted; no recipes are inferred from food names.
+
+The default approved download is **food_records.csv**, with these columns:
+
+`Study ID, Participant ID, Date, Time, Meal label, Food, Description, Amount, Unit, Recipe, Preparation method, Place, Brand, Notes, Source record`
+
+**Study ID** is the workspace's stable project identifier, separate from the participant identifier. **Date** is the food's reviewed intake date. Recipe cells list recorded ingredients, quantities, quantity basis and yield. Unknown values remain blank. CSV is UTF-8 with BOM for Excel, and formula-like text is escaped. The detailed archive retains full nested data, evidence and internal identifiers. Existing frozen releases stay unchanged; reopen, correct, resubmit and approve before creating a new release containing recipe corrections. Both owners and offline reviewers must use **0.8.0 or later** for recipe edits and returned results.
+
+### Re-process an existing result (0.8.1)
+
+In **Records**, click **Re-process anyway** beside an existing draft. For a batch, select records, choose **Process selected**, then **Re-process anyway** in the preview. Confirm the scope and API charges. This bypasses existing AI results and the extraction cache. A successful request creates a new baseline and affected reviews require another review; old drafts, saved review history and frozen releases remain available. A failed request retains the old draft. An uncertain previous API outcome requires explicit retry confirmation. Opening the preview alone never sends scans to OpenAI.
+
+Adding an ingredient or food opens a blank entry immediately, linked to the source page currently displayed. You can refine its evidence later. **Remove food** and **Remove ingredient** use a simple confirmation without a required reason. Edit history is recorded automatically.
+
+### Sync an input folder (0.9.0)
+
+In **Records**, click **Sync folder** and choose the folder containing your PDFs and metadata. If several metadata files are present, choose the relevant CSV, XLSX or JSON once. The app remembers this folder for the current study. Subsequent clicks check the folder again without selecting each PDF or retyping metadata.
+
+Sync opens a preview of new, updated and unchanged records. Choose **Import changes** to apply it; existing-record updates show the affected reviews and require confirmation. **Show files and metadata** opens the association table if you need to correct a match. Sync never starts AI processing; use **Process selected** afterwards for new scans. Unchanged records keep their existing results.
+
+Use stable `record_id` or `filename` metadata columns for reliable incremental matching. Previously confirmed identical metadata rows retain their associations, even after reordering. New or changed rows with no unambiguous file identifier require manual matching; row order is never used as evidence. Renamed files may need their record association checked. Identical PDF content is shown in the preview rather than silently merging different filenames.
+
+Deleting a file from the input folder does not delete it from the study. A source changed after preview must be synced again before confirmation. The study's `data/` folder can hold input PDFs and metadata, but `data/sources/`, internal app files and generated results are excluded. Do not edit app-managed source copies. Use **Settings → Change sync folder** if the input folder or metadata file moves. Limits per sync: 1,000 PDFs, 32 MB per PDF, 512 MB total PDFs and 4 MB metadata.
+
+### Send selected days to several reviewers
+
+Select the review days, then choose **Send for review**. Choose a reviewer and use **Add another reviewer** for each additional person. **Divide equally** distributes all selected days without overlap; **Set days per reviewer** lets you enter each person's count. The counts must cover the whole selection. Click **Create review packages** and send each downloaded ZIP to the person named on it. Each package retains that reviewer's identity when results are returned.
+
+By default, each reviewer receives one ZIP. Optional ZIP splitting changes file sizes, not reviewer assignments. This workflow distributes work; it does not assign every day to several independent reviewers. Existing packages are reused where possible. If a batch stops after some reviewers finish, completed download links remain available and saved packages can also be found under **Review packages**.
+
+### Delete an incorrect review package (0.10.3)
+
+In **Review days → Study tools → Review packages**, choose **Delete package**. The package disappears from the list, its download is blocked, and its assignments are released so you can create a replacement. Results returned from that deleted package are rejected, even if the ZIP was already sent. Previously downloaded ZIPs cannot be remotely removed.
+
+If review results already exist, a second confirmation explains that those reviews will no longer count and affected current approvals will be cleared. Saved review history and previously exported research releases are retained.
+
+### Compact page confirmation (0.10.4)
+
+After confirming a source page, its confirmation panel collapses to a small checked-status row so more of the scan stays visible. Select **Edit** on that row to change page notes or uncheck the page in Page coverage. Unchecked pages retain their confirmation controls. This applies to both study-owner and offline review. Available in version 0.10.4.

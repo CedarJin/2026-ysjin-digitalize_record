@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections import defaultdict
 from datetime import date
 from types import SimpleNamespace
@@ -32,6 +33,16 @@ def proposal(record, candidate, day, snapshot):
     ms, md = subject(meta.get("subject_id")), iso_date(meta.get("date"))
     cs = subject(candidate.content.get("subject", {}).get("normalized")) if candidate else None
     cd = iso_date(day.get("date", {}).get("normalized"))
+    source_value = day.get("date", {})
+    uncertain = bool(day.get("date_needs_confirmation")) or source_value.get("missing_reason") in {
+        "ambiguous",
+        "illegible",
+    }
+    relative = bool(source_value.get("raw")) and not cd
+    # A record-level metadata date is only a fallback for one undated intake day.
+    multiple = snapshot.get("day_count", 1) > 1
+    effective = cd or (md if not multiple and not uncertain and not relative else None)
+    needs_date = uncertain or relative or bool(cd and md and cd != md and not multiple)
     problems = []
     if not ms:
         problems.append("Metadata participant is missing.")
@@ -42,9 +53,10 @@ def proposal(record, candidate, day, snapshot):
             "metadata_date": md,
             "source_date": cd,
             "problems": problems,
+            "date_needs_confirmation": needs_date,
         },
         ms or cs,
-        md,
+        effective,
     )
 
 
@@ -52,10 +64,7 @@ def issue(code, target, message):
     return {"code": code, "target": target, "message": message, "severity": "blocking", "resolution": None}
 
 
-def project_day(unit_id, sid, day_date, members, pending):
-    """Project only selected day events/items; retain all source pages as review context."""
-    content = RecordContent(record_id=unit_id).model_dump(mode="json")
-    content["days"] = [{"day_id": "intake-day", "date": unknown().model_dump()}]
+def source_membership(unit_id, sid, day_date, members, pending):
     snapshot = {
         "documents": {},
         "metadata": {},
@@ -64,7 +73,6 @@ def project_day(unit_id, sid, day_date, members, pending):
         "review_unit": {"id": unit_id, "subject_id": sid, "date": day_date},
         "pending_placements": pending,
     }
-    seen_events, seen_items, seen_pages = set(), set(), set()
     for placement, record, candidate, source in members:
         rid = record.record_id
         snapshot["documents"].update(copy.deepcopy(source["documents"]))
@@ -89,8 +97,20 @@ def project_day(unit_id, sid, day_date, members, pending):
                 "source_day_count": source.get("day_count", 1),
             }
         )
+    snapshot["members"].sort(key=lambda m: (m["record_id"], m["day_id"]))
+    return snapshot
+
+
+def project_day(unit_id, sid, day_date, members, pending):
+    """Project only selected day events/items; retain all source pages as review context."""
+    content = RecordContent(record_id=unit_id).model_dump(mode="json")
+    content["days"] = [{"day_id": "intake-day", "date": unknown().model_dump()}]
+    snapshot = source_membership(unit_id, sid, day_date, members, pending)
+    seen_events, seen_items, seen_pages = set(), set(), set()
+    for placement, record, candidate, source in members:
+        rid = record.record_id
         raw = (
-            copy.deepcopy(candidate.content)
+            json.loads(json.dumps(candidate.content, ensure_ascii=False))
             if candidate
             else RecordContent(record_id=rid).model_dump(mode="json")
         )
@@ -98,15 +118,23 @@ def project_day(unit_id, sid, day_date, members, pending):
         event_ids = {e["event_id"] for e in events}
         items = [i for i in raw["items"] if i["event_id"] in event_ids]
         item_ids = {i["item_id"] for i in items}
-        selected_ids = event_ids | item_ids | {placement.day_id}
+        ingredient_ids = {g["item_id"] for i in items for g in i.get("ingredients", [])}
+        selected_ids = event_ids | item_ids | ingredient_ids | {placement.day_id}
         all_ids = {
             x[k]
             for group, k in [("days", "day_id"), ("events", "event_id"), ("items", "item_id")]
             for x in raw[group]
         }
 
+        all_ids |= {g["item_id"] for i in raw["items"] for g in i.get("ingredients", [])}
+
         def reference(key):
-            return "intake-day" if key == placement.day_id else rid + "::" + key
+            if key == placement.day_id:
+                return "intake-day"
+            entity_id, separator, field = key.rpartition(".")
+            if separator and entity_id == placement.day_id:
+                return "intake-day." + field
+            return rid + "::" + key
 
         def rewrite(value):
             if isinstance(value, dict):
@@ -145,9 +173,14 @@ def project_day(unit_id, sid, day_date, members, pending):
                 issue(
                     "metadata_source_difference",
                     rid + "::" + placement.day_id,
-                    "The transcription differs from metadata. Metadata determines the participant and intake date; check the food entries against the scan.",
+                    "The transcription differs from metadata. Metadata supplies the participant and a default date. Confirm the intake date against the scan.",
                 )
             )
+        if placement.proposed.get("date_needs_confirmation") and placement.status != "owner_confirmed":
+            content["days"][0]["date_needs_confirmation"] = True
+            if not content["days"][0]["date"].get("raw"):
+                original_day = next((d for d in raw["days"] if d["day_id"] == placement.day_id), {})
+                content["days"][0]["date"]["raw"] = original_day.get("date", {}).get("raw")
         for e in raw["events"]:
             if e["event_id"] in event_ids:
                 original = e["event_id"]
@@ -166,6 +199,10 @@ def project_day(unit_id, sid, day_date, members, pending):
                 original = item["item_id"]
                 item["item_id"] = rid + "::" + original
                 item["event_id"] = rid + "::" + item["event_id"]
+                for ingredient in item.get("ingredients", []):
+                    ingredient["item_id"] = rid + "::" + ingredient["item_id"]
+                    if ingredient.get("original_event_id"):
+                        ingredient["original_event_id"] = rid + "::" + ingredient["original_event_id"]
                 if item["item_id"] not in seen_items:
                     content["items"].append(item)
                     seen_items.add(item["item_id"])
@@ -332,17 +369,19 @@ def sync_day_units(service):
                     )
                     s.add(p)
                     s.flush()
-                # Reconcile existing automatic placements when adopting metadata authority.
+                # Reconcile automatic date proposals; explicit human grouping stays authoritative.
                 # Explicit additional days are retained as documented owner exceptions.
-                if not p.day_id.startswith("manual:"):
+                if not p.day_id.startswith("manual:") and p.status != "owner_confirmed":
                     proposed, sid, day_date = proposal(record, candidate, day, source)
                     if not proposed["problems"]:
-                        desired = (sid, day_date, "metadata_assigned")
-                        if (p.subject_id, p.date, p.status) != desired:
+                        desired = (sid, day_date, "date_proposed")
+                        if (p.subject_id, p.date) != (sid, day_date) or bool(
+                            p.proposed.get("date_needs_confirmation")
+                        ) != bool(proposed["date_needs_confirmation"]):
                             before = {"subject_id": p.subject_id, "date": p.date, "status": p.status}
                             p.subject_id, p.date, p.status = desired
                             p.proposed = proposed
-                            p.reason = "Participant and intake date taken from authoritative metadata."
+                            p.reason = "Participant from metadata; intake date from source when explicit, otherwise a metadata default."
                             p.confirmed_by = None
                             service.audit(
                                 s,
@@ -380,13 +419,27 @@ def sync_day_units(service):
                             "day_id": p.day_id,
                         }
                     )
-            content, snapshot = project_day(unit_id, sid, day_date, members, pending)
+            unit = s.get(DayReviewUnit, unit_id)
             policy = service.policy(s)
+            # Immutable candidate IDs and source versions identify the projection inputs.
+            # Reuse the saved projection only when every membership input still agrees.
+            if unit and unit.state != "retired":
+                membership = source_membership(unit_id, sid, day_date, members, pending)
+                existing = {**unit.snapshot, "entity_origins": {}}
+                if membership == existing and unit.fingerprint == digest(
+                    {"snapshot": unit.snapshot, "policy_id": policy.id if policy else None}
+                ):
+                    continue
+            content, snapshot = project_day(unit_id, sid, day_date, members, pending)
             fingerprint = digest({"snapshot": snapshot, "policy_id": policy.id if policy else None})
             unit = s.get(DayReviewUnit, unit_id)
             if not unit:
                 unit = DayReviewUnit(
-                    id=unit_id, project_id=service.project_id, subject_id=sid, date=stored_date or "unknown:" + unit_id, input_version=0
+                    id=unit_id,
+                    project_id=service.project_id,
+                    subject_id=sid,
+                    date=stored_date or "unknown:" + unit_id,
+                    input_version=0,
                 )
                 s.add(unit)
                 s.flush()

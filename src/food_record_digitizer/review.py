@@ -27,8 +27,19 @@ from .db import (
     now,
 )
 from .ingest import current_snapshot, digest
-from .schemas import PageCoverage, RecordContent
+from .schemas import MANUAL_DRAFT_METHODS, PageCoverage, RecordContent
 from .validation import APPROVAL_BLOCKING_CODES, refresh_issues, validate_content
+
+
+def baseline_display_mode(provenance):
+    members = provenance.get("members")
+    sources = (
+        [m.get("candidate_provenance", {"method": "manual_entry_required"}) for m in members]
+        if members
+        else [provenance]
+    )
+    manual = [p.get("method") in MANUAL_DRAFT_METHODS for p in sources]
+    return "manual_draft" if all(manual) else "mixed_draft" if any(manual) else "ai_draft"
 
 
 class ReviewError(Exception):
@@ -482,10 +493,10 @@ class ReviewService:
             ):
                 raise ReviewError("Explain the use or non-use of every attachment page before approval.")
             fresh = validate_content(data, snapshot)
-            if any(i.code in APPROVAL_BLOCKING_CODES for i in fresh):
-                raise ReviewError(
-                    "Correct structural references, missing sources, dates and identity before approval."
-                )
+            blocking = [i for i in fresh if i.code in APPROVAL_BLOCKING_CODES]
+            if blocking:
+                details = "; ".join(f"{i.target}: {i.message}" for i in blocking)
+                raise ReviewError("Correct structural references or source data before approval: " + details)
         return data.model_dump(mode="json")
 
     def save(self, actor_id, task_id, revision, content, reason="Draft saved"):
@@ -518,6 +529,14 @@ class ReviewService:
                 p.reviewed and (p.regions or p.classification == "blank") for p in data.pages
             ):
                 raise ReviewError("Confirm every source page and its meaningful regions before submitting.")
+            if any(
+                i.code == "date_needs_confirmation" for i in validate_content(data, self.snapshot(s, record))
+            ):
+                raise ReviewError(
+                    "Date needs confirmation. In Food items, confirm the date or choose Keep Unknown date before submitting."
+                )
+            if any(item.ingredient_relationship_needs_confirmation for item in data.items):
+                raise ReviewError("Confirm food / ingredient relationships in Food items before submitting.")
             sub = self.ReviewSubmission(task_id=task.id, reviewer_id=actor.id, content=task.draft)
             s.add(sub)
             s.flush()
@@ -754,6 +773,7 @@ class ReviewService:
                     {"id": u.id, "name": u.name, "role": u.role}
                     for u in s.scalars(select(ReviewUser).where(ReviewUser.project_id == self.project_id))
                 ],
+                "study_id": self.project_id,
                 "research_approved": True,
                 "records": approved,
                 "processing_report": [
@@ -1008,7 +1028,9 @@ class ReviewService:
                 if task and task.status == "submitted"
                 else "review_draft"
                 if task
-                else "ai_draft"
+                else baseline_display_mode(candidate.provenance)
+                if candidate
+                else "no_draft"
             )
             if actor.role == "owner" and not blind:
                 if (
@@ -1030,6 +1052,7 @@ class ReviewService:
             return {
                 "approval_blocking_codes": sorted(APPROVAL_BLOCKING_CODES),
                 "display_mode": display_mode,
+                "review_baseline": candidate.content if candidate and actor.role == "owner" else None,
                 "record_id": record_id,
                 "input_version": record.input_version,
                 "snapshot": snapshot,

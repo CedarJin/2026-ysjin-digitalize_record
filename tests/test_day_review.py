@@ -120,20 +120,18 @@ def test_day_grouping_submission_release_and_new_same_day_invalidates(day_review
         assert s.get(db.DayReviewTask, task).status == "stale"
 
 
-def test_metadata_overrides_scan_and_reimport_invalidates_review(day_review, tmp_path):
+def test_multiday_scan_overrides_record_date_and_reimport_invalidates_review(day_review, tmp_path):
     svc, owner, a, b, h = day_review
     add_source(svc.workspace, tmp_path, "R002", dates=["2026-01-01", "2026-01-02"])
     rows = svc.queue(owner)
-    assert len(rows) == 1
-    rid = rows[0]["record_id"]
+    assert len(rows) == 2
+    rid = next(r["record_id"] for r in rows if r["date"] == "2026-01-01")
     detail = svc.detail(owner, rid)
-    assert not detail["snapshot"]["pending_placements"]
-    assert len(detail["content"]["items"]) == 3
-    assert detail["content"]["days"][0]["date"]["normalized"] == "2026-01-01"
-    assert any(i["code"] == "metadata_source_difference" for i in detail["content"]["issues"])
-    p = svc.placements(owner)[0]
-    with pytest.raises(ReviewError, match="metadata"):
-        svc.resolve_placement(owner, p["id"], p["revision"], "S1", "2026-01-03", "Scan date")
+    assert len(detail["content"]["items"]) == 2
+    assert set(detail["snapshot"]["documents"]) == {"R001", "R002"}
+    second = svc.detail(owner, next(r["record_id"] for r in rows if r["date"] == "2026-01-02"))
+    assert len(second["content"]["items"]) == 1
+    assert "R002" in second["snapshot"]["documents"]
     task = svc.assign(owner, rid, a)
     finish(svc, a, task)
     svc.approve(owner, rid)
@@ -247,8 +245,12 @@ def test_same_day_late_ai_draft_invalidates_and_unit_identity_is_fixed(day_revie
     d = svc.detail(a, rid)
     changed = copy.deepcopy(d["content"])
     changed["days"][0]["date"]["normalized"] = "2026-01-02"
-    with pytest.raises(ReviewError, match="grouping"):
-        svc.save(a, task, d["task"]["revision"], changed)
+    changed["days"][0]["date"].pop("metadata_reference", None)
+    changed["days"][0]["date"]["evidence"] = copy.deepcopy(changed["items"][0]["evidence"])
+    assert (
+        svc.save(a, task, d["task"]["revision"], changed)["content"]["days"][0]["date"]["normalized"]
+        == "2026-01-02"
+    )
     add_source(svc.workspace, tmp_path, dates=["2026-01-01"])
     with pytest.raises(ReviewError, match="editable"):
         svc.save(a, task, d["task"]["revision"], d["content"])
@@ -337,8 +339,101 @@ def test_existing_conflict_migrates_once_without_changing_candidate(day_review):
     with svc.factory() as s:
         p = s.scalar(select(db.DayPlacement))
         revision = p.revision
-        assert p.status == "metadata_assigned"
+        assert p.status == "date_proposed"
         assert s.get(db.Candidate, candidate_id).content == original
     svc.queue(owner)
     with svc.factory() as s:
         assert s.scalar(select(db.DayPlacement)).revision == revision
+
+
+def test_field_inheritance_survives_day_grouping_and_approval(day_review):
+    svc, owner, reviewer, _, _ = day_review
+    with svc.factory.begin() as s:
+        candidate = s.scalar(select(db.Candidate))
+        raw = copy.deepcopy(candidate.content)
+        raw["items"][0]["unit"] = {"normalized": "cup", "inherited_from": "d0.date"}
+        raw["events"][0]["place"] = {"normalized": "Home", "inherited_from": "i0.description"}
+        candidate.content = RecordContent.model_validate(raw).model_dump(mode="json")
+    rid = svc.queue(owner)[0]["record_id"]
+    data = svc.detail(owner, rid)["content"]
+    assert data["items"][0]["unit"]["inherited_from"] == "intake-day.date"
+    assert data["events"][0]["place"]["inherited_from"] == "R001::i0.description"
+    task = svc.assign(owner, rid, reviewer)
+    finish(svc, reviewer, task)
+    assert svc.approve(owner, rid)
+
+
+def test_queue_overview_reconciles_once(day_review, monkeypatch):
+    svc, owner, *_ = day_review
+    import food_record_digitizer.day_review as module
+
+    calls = []
+    original = module.sync_day_units
+
+    def counted(service):
+        result = original(service)
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(module, "sync_day_units", counted)
+    browser = TestClient(create_app(svc.workspace))
+    browser.post("/api/login", json={"email": "owner@example.org", "password": "owner-password-123"})
+    response = browser.get("/api/records?overview=true")
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert response.json()["unresolved"] == len(calls[0])
+    assert response.json()["rows"] == browser.get("/api/records").json()
+
+
+def test_batch_assign_reconciles_once_and_keeps_errors(day_review, monkeypatch, tmp_path):
+    svc, owner, alice, *_ = day_review
+    add_source(svc.workspace, tmp_path, rid="R002", date="2026-01-02")
+    rows = svc.queue(owner)
+    import food_record_digitizer.day_review as module
+
+    original = module.sync_day_units
+    calls = []
+
+    def counted(service):
+        calls.append(1)
+        return original(service)
+
+    monkeypatch.setattr(module, "sync_day_units", counted)
+    ids = [r["record_id"] for r in rows]
+    result = svc.assign_many(owner, ids + [ids[0], "missing-day"], alice)
+    assert len(calls) == 1
+    assert len(result) == len(ids) + 1
+    assert all("task_id" in r for r in result[:-1])
+    assert "error" in result[-1]
+    again = svc.assign_many(owner, ids, alice)
+    assert all("error" in r for r in again)
+
+
+def test_unchanged_queue_reuses_projection_but_new_draft_rebuilds(day_review, monkeypatch):
+    svc, owner, *_ = day_review
+    before = svc.queue(owner)
+    import food_record_digitizer.day_grouping as grouping
+
+    original = grouping.project_day
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(grouping, "project_day", counted)
+    assert svc.queue(owner) == before
+    assert not calls
+    with svc.factory.begin() as session:
+        candidate = session.scalar(select(db.Candidate))
+        session.add(
+            db.Candidate(
+                record_pk=candidate.record_pk,
+                input_version=candidate.input_version,
+                content=copy.deepcopy(candidate.content),
+                provenance={"method": "new_test_draft"},
+            )
+        )
+    after = svc.queue(owner)
+    assert len(calls) == 1
+    assert after[0]["input_version"] > before[0]["input_version"]

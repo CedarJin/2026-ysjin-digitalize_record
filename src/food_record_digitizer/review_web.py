@@ -25,6 +25,7 @@ from .day_review import DayReviewService
 from .db import Audit, Batch, ReviewRelease, now
 from .imaging import render_pages
 from .ingest import InputError, ingest_batch, inspect_inputs, read_metadata
+from .research_export import research_csv
 from .review import ReviewError, future
 from .schemas import RecordContent
 
@@ -34,6 +35,7 @@ STATIC = Path(__file__).parent / "static"
 def release_zip(release):
     payload = release.payload
     entries = {
+        "food_records.csv": research_csv(payload["records"], payload.get("study_id", release.project_id)),
         "records.json": json.dumps(payload["records"], ensure_ascii=False, indent=2).encode(),
         "processing_report.json": json.dumps(payload["processing_report"], indent=2).encode(),
     }
@@ -56,6 +58,25 @@ def release_zip(release):
             writer.writerow(clean)
         entries[name] = stream.getvalue().encode()
 
+    def intake_fields(record, item, kind):
+        if kind not in {"items", "events"}:
+            return {}
+        content = record["content"]
+        event = (
+            next((e for e in content["events"] if e["event_id"] == item.get("event_id")), {})
+            if kind == "items"
+            else item
+        )
+        day = next((d for d in content["days"] if d["day_id"] == event.get("day_id")), {})
+        value = day.get("date", {})
+        return {
+            "review_group_date": record.get("date"),
+            "date": value.get("normalized"),
+            "intake_date": value.get("normalized"),
+            "date_missing_reason": value.get("missing_reason"),
+            "date_needs_confirmation": day.get("date_needs_confirmation", False),
+        }
+
     for key, filename, idfield in [
         ("days", "record_days.csv", "day_id"),
         ("events", "eating_events.csv", "event_id"),
@@ -71,6 +92,7 @@ def release_zip(release):
                     else {}
                 ),
                 **item,
+                **intake_fields(record, item, key),
             }
             for record in payload["records"]
             for item in record["content"][key]
@@ -217,7 +239,7 @@ def create_app(
 
     @app.get("/static/{name}")
     def asset(name: str):
-        if name not in {"app.js", "style.css"}:
+        if name not in {"app.js", "review_flow.js", "style.css", "work_scope.js"}:
             raise ReviewError("Not found.", 404)
         return FileResponse(STATIC / name)
 
@@ -258,7 +280,7 @@ def create_app(
         return response
 
     @app.get("/api/records")
-    def queue(request: Request, batch_id: str | None = None):
+    def queue(request: Request, batch_id: str | None = None, overview: bool = False):
         who = user(request)
         rows = service.queue(who["id"])
         if batch_id:
@@ -271,6 +293,13 @@ def create_app(
                     for r in rows
                     if set(r.get("source_record_ids", [r["record_id"]])) & set(batch.manifest["groups"])
                 ]
+        if overview:
+            return {
+                "rows": rows,
+                "unresolved": len(getattr(service, "_unresolved_placements", []))
+                if who["role"] == "owner"
+                else 0,
+            }
         return rows
 
     @app.get("/api/records/{record_id}")
@@ -481,6 +510,21 @@ def create_app(
             raise ReviewError("Enter a reviewer name and email.")
         return {"id": OfflineManager(workspace).reviewer(who["id"], body["name"], body["email"])}
 
+    @app.post("/api/offline/select-next")
+    async def select_next_review_days(request: Request):
+        from .offline import OfflineManager
+
+        who = user(request, True)
+        body = await request.json()
+        if not isinstance(body.get("reviewer_id"), str):
+            raise ReviewError("Choose a reviewer first.")
+        scope = body.get("scope")
+        if scope is not None and (not isinstance(scope, list) or any(not isinstance(i, str) for i in scope)):
+            raise ReviewError("Select a valid review scope.")
+        return OfflineManager(workspace).select_next(
+            who["id"], body["reviewer_id"], body.get("count", 100), body.get("independent", False), scope
+        )
+
     @app.post("/api/offline/export")
     async def offline_export(request: Request):
         from .offline import OfflineManager
@@ -509,6 +553,8 @@ def create_app(
                 .where(OfflinePackage.project_id == service.project_id)
                 .order_by(OfflinePackage.created_at.desc())
             ):
+                if package.manifest.get("deleted_at"):
+                    continue
                 reviewer = s.get(ReviewUser, package.reviewer_id)
                 receipts = list(
                     s.scalars(
@@ -531,6 +577,17 @@ def create_app(
                 )
             return rows
 
+    @app.post("/api/offline/packages/{package_id}/delete")
+    async def offline_delete(request: Request, package_id: str):
+        from .offline import OfflineManager
+
+        who = user(request, True)
+        body = await request.json()
+        confirmed = body.get("confirm_reviewed", False)
+        if type(confirmed) is not bool:
+            raise ReviewError("Invalid confirmation.")
+        return OfflineManager(workspace).delete_package(who["id"], package_id, confirmed)
+
     @app.get("/api/offline/packages/{package_id}/download")
     def offline_download(request: Request, package_id: str):
         from .db import OfflinePackage
@@ -541,6 +598,8 @@ def create_app(
             package = s.get(OfflinePackage, package_id)
             if not package or package.project_id != service.project_id:
                 raise ReviewError("Package not found.", 404)
+            if package.manifest.get("deleted_at"):
+                raise ReviewError("This review package was deleted and cannot be downloaded.", 410)
             path = workspace.path / "offline" / "packages" / (package.archive_sha256 + ".zip")
             if not path.exists() or sha256(path.read_bytes()) != package.archive_sha256:
                 raise ReviewError("Stored package is missing or damaged.")
@@ -605,6 +664,8 @@ def create_app(
     async def assign(request: Request):
         who = user(request, True)
         body = await request.json()
+        if hasattr(service, "assign_many"):
+            return service.assign_many(who["id"], body["record_ids"], body["assignee_id"], body.get("due_at"))
         results = []
         for record_id in body["record_ids"]:
             try:
@@ -711,12 +772,20 @@ def create_app(
         return {"id": service.release(who["id"], body["record_ids"])}
 
     @app.get("/api/releases/{release_id}/download")
-    def download(request: Request, release_id: str):
+    def download(request: Request, release_id: str, format: str = "archive"):
         user(request, True)
         with service.factory() as s:
             release = s.get(ReviewRelease, release_id)
             if not release or release.project_id != service.project_id:
                 raise ReviewError("Release not found.", 404)
+            if format == "csv":
+                return Response(
+                    research_csv(
+                        release.payload["records"], release.payload.get("study_id", release.project_id)
+                    ),
+                    media_type="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="food_records.csv"'},
+                )
             return Response(
                 release_zip(release),
                 media_type="application/zip",

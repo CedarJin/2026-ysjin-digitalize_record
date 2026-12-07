@@ -397,7 +397,7 @@ def test_import_preview_lists_affected_days_without_changing_study(ws, tmp_path)
     from food_record_digitizer.desktop_server import identity
 
     add_source(ws, tmp_path)
-    add_source(ws, tmp_path, rid="R002", sid="NEW", date="2026-10-20")
+    add_source(ws, tmp_path, rid="R002", sid="NEW", date="2026-01-01")
     service = DayReviewService(ws)
     owner = identity(ws)["id"]
     service.queue(owner)
@@ -406,7 +406,7 @@ def test_import_preview_lists_affected_days_without_changing_study(ws, tmp_path)
     directory = tmp_path / "preview-input"
     directory.mkdir()
     (directory / "upload.json").write_text('{"files": []}')
-    # Metadata alone is enough to regroup an existing source.
+    # Metadata participant correction regroups a source with the same explicit scan date.
     result = preview_plan(
         ws, directory, [], [{"record_id": "R001", "subject_id": "NEW", "date": "2026-10-20"}]
     )
@@ -423,3 +423,159 @@ def test_import_preview_lists_affected_days_without_changing_study(ws, tmp_path)
     assert same["changed"] == [] and same["unchanged"] == ["R001"]
     assert same["affected_reviews"] == []
     assert list(directory.glob("preview-*")) == []
+
+
+@pytest.mark.parametrize("error", ["api_http_401", "api_http_403", "api_http_429"])
+@pytest.mark.parametrize("recovery", ["resume", "retry"])
+def test_shared_api_failure_pauses_unsent_jobs(ws, tmp_path, monkeypatch, error, recovery):  # noqa: F811
+    add_source(ws, tmp_path, candidate=False)
+    add_source(ws, tmp_path, rid="R002", candidate=False)
+    calls, configs = [], []
+
+    class Provider:
+        def close(self):
+            pass
+
+    def fail(*args, **kwargs):
+        calls.append(args[1])
+        return {"status": "failed", "error": error} if len(calls) == 1 else {"status": "cached"}
+
+    monkeypatch.setattr("food_record_digitizer.desktop_queue.extract_record", fail)
+    q = DesktopQueue(ws, lambda config: configs.append(dict(config)) or Provider())
+    try:
+        preview = q.preview(["R001", "R002"])
+        q.enqueue(["R001", "R002"], {**DEFAULTS, "concurrency": 1}, preview["versions"])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = q.status()
+            if status["paused"] and not status["active"]:
+                break
+            time.sleep(0.02)
+        assert q.status() == {"paused": True, "active": 0, "queued": 1}
+        assert len(calls) == 1
+        if recovery == "resume":
+            q.resume("https://us.api.openai.com/v1")
+        else:
+            retry = q.preview([calls[0]])
+            q.enqueue(
+                [calls[0]],
+                {**DEFAULTS, "concurrency": 1, "base_url": "https://us.api.openai.com/v1"},
+                retry["versions"],
+            )
+        wait_queue(q)
+        assert len(calls) == (2 if recovery == "resume" else 3)
+        assert all(c["base_url"] == "https://us.api.openai.com/v1" for c in configs[1:])
+        assert configs[0]["base_url"] == DEFAULTS["base_url"]
+        assert configs[1]["base_url"] == "https://us.api.openai.com/v1"
+        assert configs[0]["model"] == configs[1]["model"]
+    finally:
+        q.close()
+
+
+def test_desktop_records_exposes_safe_regional_diagnostic(ws, tmp_path):  # noqa: F811
+    add_source(ws, tmp_path, candidate=False)
+    diagnostic = {"provider_code": "incorrect_hostname", "required_base_url": "https://us.api.openai.com/v1"}
+    with ws.factory.begin() as session:
+        record = session.scalar(select(db.Record))
+        session.add(
+            db.ExtractionRun(
+                record_pk=record.id,
+                input_version=record.input_version,
+                cache_key="synthetic-region-check",
+                status="failed",
+                error_code="api_http_401",
+                configuration={"failure_diagnostic": diagnostic},
+            )
+        )
+    q = DesktopQueue(ws)
+    try:
+        row = q.records()[0]
+        assert row["error"] == "api_http_401"
+        assert row["failure_diagnostic"] == diagnostic
+        assert q.status()["active"] == 0
+    finally:
+        q.close()
+
+
+@pytest.mark.parametrize("method", ["manual_entry", "manual_attachment_update"])
+def test_manual_draft_is_not_reused_as_ai_and_original_is_retained(ws, tmp_path, method):  # noqa: F811
+    from test_extraction import FakeProvider
+
+    add_source(ws, tmp_path, candidate=False)
+    app = study_app(ws, "secret")
+    try:
+        client = TestClient(app, headers={"x-desktop-capability": "secret"})
+        assert client.post("/desktop/manual/R001").status_code == 200
+        day = client.get("/api/records").json()[0]["record_id"]
+        assert client.get("/api/records/" + day).json()["display_mode"] == "manual_draft"
+        exported = client.post("/desktop/export/drafts", json={"ids": ["R001"]})
+        assert exported.status_code == 400
+        assert "No current AI drafts" in exported.json()["error"]
+    finally:
+        app.state.queue.close()
+    with ws.factory.begin() as session:
+        candidate = session.scalar(select(db.Candidate))
+        candidate.provenance = {**candidate.provenance, "method": method}
+        original_id, original_content = candidate.id, candidate.content
+    provider = FakeProvider()
+    q = DesktopQueue(ws, lambda config: provider)
+    try:
+        row = q.records()[0]
+        assert row["state"] == "manual_draft" and row["manual_draft"] and not row["has_ai_candidate"]
+        scope = q.preview(["R001"])
+        assert scope["reuse"] == 0 and scope["requests"] == 1 and scope["manual_drafts"] == 1
+        q.enqueue(["R001"], DEFAULTS, scope["versions"])
+        wait_queue(q)
+        assert provider.calls == 1
+        row = q.records()[0]
+        assert row["state"] == "draft_ready" and row["has_ai_candidate"] and not row["manual_draft"]
+        assert q.preview(["R001"])["reuse"] == 1
+        with ws.factory() as session:
+            assert session.get(db.Candidate, original_id).content == original_content
+            assert len(list(session.scalars(select(db.Candidate)))) == 2
+    finally:
+        q.close()
+
+
+@pytest.mark.parametrize(
+    "provenance,mode",
+    [
+        ({"run_id": "original-ai"}, "ai_draft"),
+        ({"method": "manual_entry"}, "manual_draft"),
+        ({"members": [{"candidate_provenance": {"method": "manual_entry_required"}}]}, "manual_draft"),
+        (
+            {
+                "members": [
+                    {"candidate_provenance": {"run_id": "original-ai"}},
+                    {"candidate_provenance": {"method": "manual_entry"}},
+                ]
+            },
+            "mixed_draft",
+        ),
+    ],
+)
+def test_preview_baseline_label_respects_origin(provenance, mode):
+    from food_record_digitizer.review import baseline_display_mode
+
+    assert baseline_display_mode(provenance) == mode
+
+
+def test_desktop_and_review_entrypoints_serve_every_script(ws):  # noqa: F811
+    """Catch missing allowlist entries before packaging the desktop app."""
+    import re
+
+    app = study_app(ws, "asset-test")
+    try:
+        client = TestClient(app, headers={"x-desktop-capability": "asset-test"})
+        for page in ("/", "/review"):
+            response = client.get(page)
+            assert response.status_code == 200
+            scripts = re.findall(r'<script[^>]+src="([^"]+)"', response.text)
+            assert scripts
+            for script in scripts:
+                asset = client.get(script)
+                assert asset.status_code == 200, script
+                assert "javascript" in asset.headers["content-type"], script
+        assert client.get("/api/me").json()["study_path"] == str(ws.root)
+    finally:
+        app.state.queue.close()

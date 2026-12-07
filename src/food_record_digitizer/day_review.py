@@ -40,10 +40,17 @@ class DayReviewService(ReviewService):
         # Validate source versions again inside the operation's transaction.
         for member in record.snapshot["members"]:
             source = s.scalar(select(db.Record).where(db.Record.id == member["record_pk"]).with_for_update())
-            candidate = ReviewService.latest(self, s, source)
+            candidate_id = s.scalar(
+                select(db.Candidate.id)
+                .where(
+                    db.Candidate.record_pk == source.id, db.Candidate.input_version == source.input_version
+                )
+                .order_by(db.Candidate.created_at.desc(), db.Candidate.id.desc())
+                .limit(1)
+            )
             if (
                 source.input_version != member["input_version"]
-                or (candidate.id if candidate else None) != member["candidate_id"]
+                or candidate_id != member["candidate_id"]
                 or source.active_run_id != member["active_run_id"]
                 or source.state == "excluded"
             ):
@@ -94,22 +101,34 @@ class DayReviewService(ReviewService):
                         )
         return super().assign(actor_id, record_id, assignee_id, due_at)
 
+    def assign_many(self, actor_id, record_ids, assignee_id, due_at=None):
+        """Reconcile once per batch; each assignment still validates live sources."""
+        with self.factory() as session:
+            self.actor(session, actor_id, True)
+        with self._sync_lock:
+            self._unresolved_placements = sync_day_units(self)
+            results = []
+            for record_id in dict.fromkeys(record_ids):
+                try:
+                    task_id = DayReviewService.assign.__wrapped__(
+                        self, actor_id, record_id, assignee_id, due_at
+                    )
+                    results.append({"record_id": record_id, "task_id": task_id})
+                except ReviewError as exc:
+                    results.append({"record_id": record_id, "error": str(exc)})
+            return results
+
     def checked(self, content, record, snapshot, baseline, final=False):
         days = content.get("days", [])
-        if len(days) != 1 or days[0]["day_id"] != "intake-day":
-            raise ReviewError(
-                "A day review must contain exactly one intake day. Correct source grouping to move or split a day."
-            )
-        day_date = days[0]["date"].get("normalized")
+        if not days:
+            raise ReviewError("At least one intake day is required; an unknown date may be blank.")
         sid = content.get("subject", {}).get("normalized")
-        if (day_date is not None and day_date != iso_date(record.date)) or (
-            sid is not None and sid != record.subject_id
-        ):
-            raise ReviewError(
-                "Subject and date must match this group. Ask the owner to correct source grouping first."
-            )
-        if final and (day_date != iso_date(record.date) or sid != record.subject_id):
-            raise ReviewError("Confirm the grouped subject and date with source evidence before approval.")
+        if sid is not None and sid != record.subject_id:
+            raise ReviewError("Participant must match this review. Ask the owner to correct metadata.")
+        if final and sid != record.subject_id:
+            raise ReviewError("Confirm the participant before approval.")
+        # Review assignments remain stable, including offline packages. Per-food
+        # date corrections follow event.day_id and are exported as effective dates.
         return super().checked(content, record, snapshot, baseline, final)
 
     def queue(self, actor_id):
@@ -241,12 +260,8 @@ class DayReviewService(ReviewService):
                 raise ReviewError("Source day changed. Reload before confirming its grouping.", 409)
             if not p.day_id.startswith("manual:"):
                 meta = current_snapshot(s, r)["metadata"].get(r.record_id, {})
-                if (subject(meta.get("subject_id")) and sid != subject(meta.get("subject_id"))) or (
-                    iso_date(meta.get("date")) and day_date != iso_date(meta.get("date"))
-                ):
-                    raise ReviewError(
-                        "Participant and date must follow metadata. Correct and re-import metadata first."
-                    )
+                if subject(meta.get("subject_id")) and sid != subject(meta.get("subject_id")):
+                    raise ReviewError("Participant must follow metadata. Correct metadata first.")
             before = {"subject_id": p.subject_id, "date": p.date}
             p.subject_id, p.date, p.reason = sid, day_date, reason.strip()
             p.status, p.confirmed_by = "owner_confirmed", actor.id
@@ -387,7 +402,7 @@ def reconciled(method):
         with self.factory() as s:
             self.actor(s, actor_id)
         with self._sync_lock:
-            sync_day_units(self)
+            self._unresolved_placements = sync_day_units(self)
             return method(self, actor_id, *args, **kwargs)
 
     return call

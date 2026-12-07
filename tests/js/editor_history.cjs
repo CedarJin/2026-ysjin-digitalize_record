@@ -1,0 +1,12 @@
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const source=fs.readFileSync('src/food_record_digitizer/static/app.js','utf8');
+const S={content:{items:['a','b','c'].map(item_id=>({item_id}))},dateSelected:new Set(),undoStack:[],redoStack:[]};
+const ctx=vm.createContext({S,clone:structuredClone,editable:()=>true,renderEditor:()=>{},changed:()=>ctx.recordUndo()});
+vm.runInContext(source.slice(source.indexOf('function recordUndo('),source.indexOf('function filterFoods(')),ctx);
+ctx.recordUndo();ctx.reorderFoods(['b','c'],'a');assert.deepEqual(S.content.items.map(x=>x.item_id),['b','c','a']);
+ctx.undoEdit();assert.deepEqual(S.content.items.map(x=>x.item_id),['a','b','c']);
+ctx.undoEdit(true);assert.deepEqual(S.content.items.map(x=>x.item_id),['b','c','a']);
+S.content.items.pop();ctx.recordUndo();ctx.undoEdit();assert.equal(S.content.items.length,3);
+ctx.undoEdit();assert.deepEqual(S.content.items.map(x=>x.item_id),['a','b','c']);
+S.content.items[0].item_id='edited';ctx.recordUndo();assert.equal(S.redoStack.length,0);
+console.log('Multi-food reordering, deletion undo, redo and new-edit history passed');
